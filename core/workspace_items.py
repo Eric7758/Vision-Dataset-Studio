@@ -106,6 +106,7 @@ class ItemRepository(_StateProxy):
         status: Optional[str] = None,
         rating: Optional[int] = None,
         automotive: Optional[dict] = None,
+        focal_crop=...,
         merge: bool = True,
         merge_lists: bool = False,
         persist: bool = True,
@@ -123,6 +124,8 @@ class ItemRepository(_StateProxy):
             patch["rating"] = rating
         if automotive is not None:
             patch["automotive"] = automotive
+        if focal_crop is not ...:
+            patch["focal_crop"] = focal_crop
         updated = normalize_item_annotation(
             patch,
             existing=existing,

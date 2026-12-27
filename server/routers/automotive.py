@@ -18,6 +18,8 @@ from core.automotive_taxonomy import (
 )
 from core.dataset_audit import build_dataset_audit, find_near_duplicates
 from core.dataset_workspace import DatasetWorkspace
+from core.image_telemetry import build_item_telemetry
+from core.pair_matcher import audit_existing_pairs, suggest_orphan_pairs
 from core.sample_dataset import load_demo_workspace
 from server.caption_workflow import caption_with_backend, collect_item_images
 from server.dependencies import (
@@ -38,8 +40,25 @@ class ItemAnnotateRequest(BaseModel):
     status: Optional[str] = None
     rating: Optional[int] = None
     automotive: Optional[dict] = None
+    focal_crop: Optional[dict] = None
+    focal_crop_set: bool = False
     merge: bool = True
     merge_lists: bool = False
+
+
+class PairLinkItem(BaseModel):
+    control_name: str = ""
+    result_name: str = ""
+    role: str = "control1"
+
+
+class PairApplyRequest(BaseModel):
+    pairs: list[PairLinkItem] = []
+
+
+class PairUnlinkRequest(BaseModel):
+    name: str = ""
+    role: str = "control1"
 
 
 class ItemCompileCaptionRequest(BaseModel):
@@ -116,15 +135,63 @@ def get_duplicates(
     return {"ok": True, "threshold": threshold, "clusters": clusters}
 
 
+@router.get("/pairing/suggest")
+def pairing_suggest(
+    role: str = Query("control1"),
+    min_score: float = Query(35.0, ge=0.0, le=100.0),
+    ws: DatasetWorkspace = Depends(get_workspace),
+):
+    return {"ok": True, **suggest_orphan_pairs(ws, role=role, min_score=min_score)}
+
+
+@router.get("/pairing/audit")
+def pairing_audit(
+    role: str = Query("control1"),
+    ws: DatasetWorkspace = Depends(get_workspace),
+):
+    return {"ok": True, **audit_existing_pairs(ws, role=role)}
+
+
+@router.post("/pairing/apply")
+def pairing_apply(req: PairApplyRequest, ws: DatasetWorkspace = Depends(get_workspace)):
+    applied: list[dict] = []
+    errors: list[dict] = []
+    for p in req.pairs:
+        try:
+            res = ws.link_control_to_result(p.control_name, p.result_name, role=p.role)
+            applied.append(res["linked"])
+        except Exception as exc:
+            errors.append({"control_name": p.control_name, "result_name": p.result_name, "error": str(exc)})
+    if applied:
+        touch_active_project_content()
+    return {"ok": True, "applied": applied, "errors": errors, "workspace": ws.get_workspace_summary()}
+
+
+@router.post("/pairing/unlink")
+def pairing_unlink(req: PairUnlinkRequest, ws: DatasetWorkspace = Depends(get_workspace)):
+    res = ws.unlink_control_role(req.name, role=req.role)
+    touch_active_project_content()
+    return {"ok": True, **res}
+
+
+@router.get("/item/telemetry")
+def item_telemetry(name: str = Query(""), ws: DatasetWorkspace = Depends(get_workspace)):
+    if not name:
+        raise ValueError("Missing item name.")
+    return {"ok": True, "telemetry": build_item_telemetry(ws, name)}
+
+
 @router.post("/item/annotate")
 def annotate_item(req: ItemAnnotateRequest, ws: DatasetWorkspace = Depends(get_workspace)):
     if not req.name:
         raise ValueError("Missing item name.")
+    crop_arg = req.focal_crop if (req.focal_crop_set or req.focal_crop is not None) else ...
     item = ws.save_annotation(
         req.name,
         status=req.status,
         rating=req.rating,
         automotive=req.automotive,
+        focal_crop=crop_arg,
         merge=req.merge,
         merge_lists=req.merge_lists,
     )

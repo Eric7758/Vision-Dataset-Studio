@@ -75,10 +75,17 @@ def process_viewer_item_scale(*, item: dict, target_megapixels: float, control_c
         source = Path(source_value)
         if not source.is_file():
             continue
+        item_crop = item.get("focal_crop") if isinstance(item.get("focal_crop"), dict) else None
         with Image.open(source) as image:
-            target_size = target_size_for(image.size, target_pixels, 16)
+            src_size = image.size
+            if item_crop:
+                src_size = (
+                    max(1, int(round(src_size[0] * float(item_crop.get("w", 1.0))))),
+                    max(1, int(round(src_size[1] * float(item_crop.get("h", 1.0))))),
+                )
+            target_size = target_size_for(src_size, target_pixels, 16)
         target = _viewer_target_path(root, role, str(item.get("name", "") or source.stem))
-        write_processed_image(source, target, target_size)
+        write_processed_image(source, target, target_size, focal_crop=item_crop)
         output_paths[role] = str(target)
         target_sizes[role] = [target_size[0], target_size[1]]
 
@@ -192,8 +199,15 @@ def process_workspace_images(
                 used_names,
                 preserve_subfolders=True,
             )
+            item_crop = item.get("focal_crop") if isinstance(item.get("focal_crop"), dict) else None
             with Image.open(result_source) as image:
-                target_size = target_size_for(image.size, target_pixels, multiple)
+                src_size = image.size
+                if item_crop:
+                    src_size = (
+                        max(1, int(round(src_size[0] * float(item_crop.get("w", 1.0))))),
+                        max(1, int(round(src_size[1] * float(item_crop.get("h", 1.0))))),
+                    )
+                target_size = target_size_for(src_size, target_pixels, multiple)
 
             result_target = image_target_path(
                 process_root,
@@ -203,7 +217,7 @@ def process_workspace_images(
                 process_images=True,
                 role="result",
             )
-            write_processed_image(result_source, result_target, target_size)
+            write_processed_image(result_source, result_target, target_size, focal_crop=item_crop)
             text_target = _caption_target_path(process_root, process_prefix, base_name)
             text_target.parent.mkdir(parents=True, exist_ok=True)
             text_target.write_text(str(item.get("text") or "").strip(), encoding="utf-8")
@@ -228,19 +242,20 @@ def process_workspace_images(
                     process_images=True,
                     role=role,
                 )
-                write_processed_image(role_source, role_target, target_size)
+                write_processed_image(role_source, role_target, target_size, focal_crop=item_crop)
                 processed_files[role] = str(role_target.relative_to(process_root))
 
             processed += 1
-            manifest_items.append(
-                {
-                    "name": item.get("name", ""),
-                    "processed_name": base_name,
-                    "caption_source": item.get("caption_source", ""),
-                    "files": processed_files,
-                    "target_size": list(target_size),
-                }
-            )
+            entry = {
+                "name": item.get("name", ""),
+                "processed_name": base_name,
+                "caption_source": item.get("caption_source", ""),
+                "files": processed_files,
+                "target_size": list(target_size),
+            }
+            if item_crop:
+                entry["focal_crop"] = item_crop
+            manifest_items.append(entry)
             done += 1
             emit(current_name, "ok", f"Processed {base_name}")
         except Exception as exc:

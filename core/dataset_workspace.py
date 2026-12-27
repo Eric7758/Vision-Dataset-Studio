@@ -640,6 +640,7 @@ class DatasetWorkspace:
         status: Optional[str] = None,
         rating: Optional[int] = None,
         automotive: Optional[dict] = None,
+        focal_crop=...,
         merge: bool = True,
         merge_lists: bool = False,
         persist: bool = True,
@@ -650,6 +651,7 @@ class DatasetWorkspace:
                 status=status,
                 rating=rating,
                 automotive=automotive,
+                focal_crop=focal_crop,
                 merge=merge,
                 merge_lists=merge_lists,
                 persist=persist,
@@ -716,6 +718,14 @@ class DatasetWorkspace:
     def restore_excluded(self, names: Optional[list[str]] = None) -> dict:
         with self._lock:
             return self._batch.restore_excluded(names)
+
+    def link_control_to_result(self, control_name: str, result_name: str, *, role: str = "control1") -> dict:
+        with self._lock:
+            return self._batch.link_control_to_result(control_name, result_name, role=role)
+
+    def unlink_control_role(self, name: str, *, role: str = "control1") -> dict:
+        with self._lock:
+            return self._batch.unlink_control_role(name, role=role)
 
     # ------------------------------------------------------------------
     # 无状态依赖方法（保留在门面）

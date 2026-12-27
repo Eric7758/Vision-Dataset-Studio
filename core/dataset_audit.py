@@ -286,6 +286,52 @@ def build_dataset_audit(
         res_mismatch_count = len(workspace._resolution_mismatch)
         excluded_count = len(workspace.excluded_names)
 
+        # Compute physical sharpness check (cached) for readiness & blur alerts
+        from core.image_telemetry import _cached_image_metrics
+        blurry_names: list[str] = []
+        sharp_scores: list[int] = []
+        for name in names:
+            p = workspace.files.get("result", {}).get(name) or workspace.files.get("control1", {}).get(name)
+            if p and p.exists():
+                q = _cached_image_metrics(p).get("quality", {})
+                sh = int(q.get("sharpness", 0))
+                sharp_scores.append(sh)
+                if sh < 22:
+                    blurry_names.append(name)
+
+        # Full 6 exterior viewpoints for 360° polar radar (explicitly surface 0-count blind spots)
+        radar_angles = ("front", "front_34", "side", "rear_34", "rear", "top")
+        vp_cfg = AUTOMOTIVE_TAXONOMY.get("viewpoint", {}).get("options", [])
+        vp_map = {opt["id"]: opt for opt in vp_cfg}
+        viewpoint_radar = [
+            {
+                "id": vid,
+                "label_zh": vp_map.get(vid, {}).get("zh", vid),
+                "label_en": vp_map.get(vid, {}).get("en", vid),
+                "count": dim_counters["viewpoint"].get(vid, 0),
+            }
+            for vid in radar_angles
+        ]
+
+        # Composite dataset readiness score (0..100)
+        if total > 0:
+            cap_ratio = captioned_count / total
+            ann_ratio = annotated_count / total
+            app_ratio = status_counter["approved"] / total
+            clean_res = 1.0 - min(1.0, res_mismatch_count / total)
+            clean_ctrl = 1.0 - min(1.0, missing_control_count / total)
+            clean_blur = 1.0 - min(1.0, len(blurry_names) / total)
+            readiness_score = int(round(
+                cap_ratio * 28.0
+                + ann_ratio * 22.0
+                + app_ratio * 22.0
+                + clean_res * 10.0
+                + clean_ctrl * 10.0
+                + clean_blur * 8.0
+            ))
+        else:
+            readiness_score = 0
+
         payload: dict[str, Any] = {
             "summary": {
                 "total": total,
@@ -300,15 +346,20 @@ def build_dataset_audit(
                 "resolution_mismatch": res_mismatch_count,
                 "short_captions": len(short_caption_names),
                 "duplicate_caption_groups": len(dup_caption_groups),
+                "blurry_count": len(blurry_names),
+                "avg_sharpness": round(sum(sharp_scores) / len(sharp_scores), 1) if sharp_scores else 0.0,
+                "readiness_score": max(0, min(100, readiness_score)),
             },
             "distributions": {
                 **{f: _format_distribution(dim_counters[f], f, total) for f in SINGLE_FIELDS},
+                "viewpoint_radar": viewpoint_radar,
                 "aspect_ratios": _format_distribution(aspect_counter, "aspect_ratios", total),
                 "resolution_tiers": _format_distribution(tier_counter, "resolution_tiers", total),
             },
             "caption_issues": {
                 "missing_names": missing_caption_names[:100],
                 "short_names": short_caption_names[:100],
+                "blurry_names": blurry_names[:50],
                 "duplicate_caption_groups": dup_caption_groups[:30],
                 "top_tokens": [
                     {"token": tok, "count": cnt}

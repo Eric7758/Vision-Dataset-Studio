@@ -157,10 +157,34 @@ def default_automotive_data() -> dict[str, Any]:
     }
 
 
+def normalize_focal_crop(raw: Any) -> dict[str, float] | None:
+    """规范化非破坏性焦点裁切框 {x, y, w, h}（归一化至 [0, 1]）。空值或无效返回 None。"""
+    if not isinstance(raw, dict) or not raw:
+        return None
+    try:
+        x = float(raw.get("x", 0.0))
+        y = float(raw.get("y", 0.0))
+        w = float(raw.get("w", 1.0))
+        h = float(raw.get("h", 1.0))
+    except (TypeError, ValueError):
+        return None
+    if any(not (0.0 <= v <= 1.0) for v in (x, y, w, h)):
+        return None
+    x = max(0.0, min(0.95, x))
+    y = max(0.0, min(0.95, y))
+    w = max(0.05, min(1.0 - x, w))
+    h = max(0.05, min(1.0 - y, h))
+    # Full frame crop is effectively no crop
+    if x <= 0.002 and y <= 0.002 and w >= 0.996 and h >= 0.996:
+        return None
+    return {"x": round(x, 4), "y": round(y, 4), "w": round(w, 4), "h": round(h, 4)}
+
+
 def default_item_annotation() -> dict[str, Any]:
     return {
         "status": "pending",
         "rating": 0,
+        "focal_crop": None,
         "automotive": default_automotive_data(),
     }
 
@@ -214,6 +238,7 @@ def normalize_item_annotation(
     if merge and isinstance(existing, dict):
         base["status"] = normalize_status(existing.get("status"), "pending")
         base["rating"] = normalize_rating(existing.get("rating"), 0)
+        base["focal_crop"] = normalize_focal_crop(existing.get("focal_crop"))
         ex_auto = existing.get("automotive") if isinstance(existing.get("automotive"), dict) else {}
         for f in SINGLE_FIELDS:
             base["automotive"][f] = _normalize_single_field(f, ex_auto.get(f))
@@ -228,6 +253,8 @@ def normalize_item_annotation(
         base["status"] = normalize_status(raw["status"], base["status"])
     if "rating" in raw and raw["rating"] is not None:
         base["rating"] = normalize_rating(raw["rating"], base["rating"])
+    if "focal_crop" in raw:
+        base["focal_crop"] = normalize_focal_crop(raw["focal_crop"])
 
     auto_in = raw.get("automotive") if isinstance(raw.get("automotive"), dict) else None
     if auto_in is None and any(k in raw for k in (*SINGLE_FIELDS, *MULTI_FIELDS, "notes")):

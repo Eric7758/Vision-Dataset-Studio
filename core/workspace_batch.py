@@ -1117,3 +1117,113 @@ class BatchOperations(_StateProxy):
         self._workspace._save_workspace_state()
         summary = self._workspace.open_dirs(load_state=True)
         return {"restored": len(target_set), "workspace": summary}
+
+    # ------------------------------------------------------------------
+    # 智能配对提交与错配拆解
+    # ------------------------------------------------------------------
+    def link_control_to_result(
+        self,
+        control_name: str,
+        result_name: str,
+        *,
+        role: str = "control1",
+    ) -> dict:
+        if role not in CONTROL_ROLES:
+            raise ValueError(f"Unsupported control role: {role}")
+        control_name = str(control_name or "").strip()
+        result_name = str(result_name or "").strip()
+        if control_name not in self.file_names:
+            raise KeyError(control_name)
+        if result_name not in self.file_names:
+            raise KeyError(result_name)
+        if control_name == result_name:
+            return {"linked": {"control_name": control_name, "result_name": result_name, "role": role}, "workspace": self._workspace.get_workspace_summary()}
+
+        src_path = self.files[role].get(control_name)
+        if not src_path or not src_path.exists():
+            raise FileNotFoundError(f"{role} image not found for item: {control_name}")
+        res_path = self.files["result"].get(result_name)
+        if not res_path or not res_path.exists():
+            raise FileNotFoundError(f"result image not found for item: {result_name}")
+        if self.files[role].get(result_name) and self.files[role][result_name].exists():
+            raise FileExistsError(f"{result_name} already has a {role} image; unlink it first.")
+
+        ctrl_root = self.dirs.get(role) or src_path.parent
+        # Preserve subfolder structure of result_name if any
+        res_rel = Path(str(result_name).replace("\\", "/"))
+        parent_parts = [p for p in res_rel.parent.parts if p not in ("", ".")]
+        target_dir = ctrl_root.joinpath(*parent_parts) if parent_parts else ctrl_root
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_path = target_dir / f"{res_rel.name}{src_path.suffix}"
+        if target_path.exists() and target_path.resolve() != src_path.resolve():
+            raise FileExistsError(f"Target control file already exists: {target_path}")
+
+        src_path.rename(target_path)
+        self.files[role].pop(control_name, None)
+        self.files[role][result_name] = target_path
+
+        # Remove orphan control entry if it no longer owns any role image or caption
+        still_used = any(control_name in self.files[r] for r in IMAGE_ROLES) or control_name in self.txt_files
+        if not still_used:
+            self.file_names = [n for n in self.file_names if n != control_name]
+            self.annotations.pop(control_name, None)
+            self.caption_overrides.pop(control_name, None)
+            self.caption_deleted.discard(control_name)
+            self.excluded_names.discard(control_name)
+
+        self._workspace._invalidate_image_state(control_name, result_name)
+        self._state.mark_global_segments_dirty()
+        self.file_names = sorted(self.file_names, key=_natural_key)
+        self._workspace._save_workspace_state()
+        self._workspace._ensure_resolution_index()
+        return {
+            "linked": {
+                "control_name": control_name,
+                "result_name": result_name,
+                "role": role,
+                "from": str(src_path),
+                "to": str(target_path),
+            },
+            "item": self._workspace._serialize_item(result_name),
+            "workspace": self._workspace.get_workspace_summary(),
+        }
+
+    def unlink_control_role(self, name: str, *, role: str = "control1") -> dict:
+        if role not in CONTROL_ROLES:
+            raise ValueError(f"Unsupported control role: {role}")
+        name = str(name or "").strip()
+        if name not in self.file_names:
+            raise KeyError(name)
+        src_path = self.files[role].get(name)
+        if not src_path or not src_path.exists():
+            raise FileNotFoundError(f"{role} image not found for item: {name}")
+
+        rel = Path(str(name).replace("\\", "/"))
+        parent = rel.parent.as_posix()
+        base_stem = f"{rel.name}_unlinked_{role}"
+        idx = 1
+        while True:
+            cand_stem = base_stem if idx == 1 else f"{base_stem}_{idx}"
+            cand_name = cand_stem if parent in ("", ".") else f"{parent}/{cand_stem}"
+            cand_path = src_path.with_name(f"{cand_stem}{src_path.suffix}")
+            if cand_name not in self.file_names and not cand_path.exists():
+                break
+            idx += 1
+
+        src_path.rename(cand_path)
+        self.files[role].pop(name, None)
+        self.files[role][cand_name] = cand_path
+        self.file_names.append(cand_name)
+        self.file_names = sorted(self.file_names, key=_natural_key)
+        self._workspace._invalidate_image_state(name, cand_name)
+        self._workspace._save_workspace_state()
+        self._workspace._ensure_resolution_index()
+        return {
+            "unlinked": {
+                "name": name,
+                "role": role,
+                "orphan_name": cand_name,
+                "path": str(cand_path),
+            },
+            "workspace": self._workspace.get_workspace_summary(),
+        }

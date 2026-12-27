@@ -109,3 +109,18 @@ frontend/
 - **路径穿越防护**：所有静态文件路由与项目资源路由通过 `is_relative_to()` 严格校验绝对解析路径。
 - **XSS 防护**：前端所有动态文件名、标签、Caption 与日志输出统一通过 `escapeHtml` 渲染。
 - **路由兜底顺序**：`/api/v1` 和 `/api` 路由先挂载，紧接 `/api/{rest:path}` JSON 404 兜底，最后挂载前端静态路由。
+
+## 7. v2.5 扩展模块与端点
+
+- **纯 Python 跨模态配对 (`core/pair_matcher.py`)**：无极性 HOG（`6×4×8=192` 维）+ 移位 Sobel 边缘 NCC（`24×16`，`dx/dy ∈ [-2..2]`）+ 动态零文件名权重 + Kuhn-Munkres 全局最优二分图匹配 (`hungarian_max_weight`)。
+- **CMF 漆面色卡与画质遥测 (`core/image_telemetry.py`)**：中央主体区域（`18–82% x`, `30–80% y`）12 色中位切分 + 饱和度显著性加权，映射至汽车 CMF 漆面色名与 `prompt_en`；计算锐度、对比度、高光/暗部裁切占比与单图就绪度（带 `(path, mtime_ns, size)` LRU 缓存）。
+- **非破坏性配对裁切 (`focal_crop`)**：归一化 `{x, y, w, h}` 持久化于工作区 `annotations`，在 `dataset_exporter.export_dataset` 与 `dataset_image_processor`（缩放与批处理）中同步裁切 `result` 与 `control*`，并记录至 `manifest.json`。
+- **示例集会话隔离 (`core/sample_dataset.py`)**：加载内置示例集时自动复制至 `TMP_DIR/automotive_demo_session`，确保演示配对/编辑不污染仓库源文件。
+- **新增 API 路由（`/api/v1/automotive/*` 与 `/api/automotive/*`）**：
+  - `GET /pairing/suggest?role=control1&min_score=35`
+  - `GET /pairing/audit?role=control1`
+  - `POST /pairing/apply` · `POST /pairing/unlink`
+  - `GET /item/telemetry?name=...`
+  - `POST /item/annotate` 新增 `focal_crop` 与 `focal_crop_set` 字段
+- **新增前端模块**：`components/turntableCompass.js`、`components/opticalCanvas.js`、`views/pairingView.js`、`styles/pairing.css` 以及 `store.js` 轻量级 Undo/Redo 栈。
+

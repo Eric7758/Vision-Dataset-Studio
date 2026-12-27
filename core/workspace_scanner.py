@@ -303,6 +303,10 @@ class WorkspaceScanner(_StateProxy):
         visible_names = set(self.file_names)
         status_counts = {"approved": 0, "pending": 0, "rejected": 0}
         annotated_count = 0
+        primary_ctrl = self.files["control1"]
+        res_files = self.files["result"]
+        orphan_controls = sum(1 for name in self.file_names if name in primary_ctrl and name not in res_files) if self.control_count >= 1 else 0
+        orphan_results = sum(1 for name in self.file_names if name in res_files and name not in primary_ctrl) if self.control_count >= 1 else 0
         for name in self.file_names:
             ann = self._get_annotation(name)
             status_counts[ann["status"]] = status_counts.get(ann["status"], 0) + 1
@@ -330,6 +334,8 @@ class WorkspaceScanner(_StateProxy):
                 "pending": status_counts["pending"],
                 "rejected": status_counts["rejected"],
                 "annotated": annotated_count,
+                "orphan_controls": orphan_controls,
+                "orphan_results": orphan_results,
             },
             "folders": sorted(self._workspace_folders, key=_natural_key),
         }
@@ -532,6 +538,7 @@ class WorkspaceScanner(_StateProxy):
             },
             "status": ann["status"],
             "rating": ann["rating"],
+            "focal_crop": ann.get("focal_crop"),
             "automotive": ann["automotive"],
             "caption_preview": text.strip()[:120],
             "caption_words": self._approx_word_count(text),
@@ -617,6 +624,7 @@ class WorkspaceScanner(_StateProxy):
             "caption_words": self._approx_word_count(text),
             "status": ann["status"],
             "rating": ann["rating"],
+            "focal_crop": ann.get("focal_crop"),
             "automotive": ann["automotive"],
             "resolution": resolution,
             "flags": {

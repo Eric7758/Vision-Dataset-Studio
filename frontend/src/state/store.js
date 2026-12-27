@@ -63,7 +63,7 @@ const defaultAiConfig = {
 
 export const state = {
   theme: readStr("theme", "dark"),
-  mode: "gallery", // gallery | workbench | audit | pipeline
+  mode: "gallery", // gallery | pairing | workbench | audit | pipeline
   taxonomy: null,
   statuses: ["pending", "approved", "rejected"],
   singleFields: ["domain", "stage", "viewpoint", "body_type", "lighting"],
@@ -112,13 +112,42 @@ export const state = {
   translatedText: "",
   imageVersion: 1,
 
-  // Workbench canvas
-  viewMode: readStr("viewMode", "curtain"), // single | curtain | compare | grid
+  // Workbench canvas & optical tools
+  viewMode: readStr("viewMode", "curtain"), // single | curtain | overlay | compare | grid
   curtainPos: 50,
   zoom: 1,
   panX: 0,
   panY: 0,
   peekControl: false,
+  optical: {
+    overlayOpacity: 85, // 0..100
+    overlayColor: "cyan", // cyan | amber | white
+    diffHeatmap: false,
+    zebra: false,
+    shadowLift: false,
+    loupe: false,
+    guides: false,
+    cropMode: false,
+    cropAspect: 0, // 0 = free, else ratio like 16/9
+  },
+
+  // Pairing studio cache
+  pairing: {
+    tab: "suggest", // suggest | audit
+    role: "control1",
+    loaded: false,
+    loading: false,
+    suggest: null,
+    audit: null,
+    selectedKey: "",
+  },
+
+  // Per-item CMF palette & quality telemetry cache
+  telemetry: null,
+
+  // Lightweight Undo / Redo stacks
+  undoStack: [],
+  redoStack: [],
 
   // Quick phrases
   quickPhrases: readJson("quickPhrases", DEFAULT_QUICK_PHRASES),

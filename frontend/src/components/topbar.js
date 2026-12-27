@@ -42,9 +42,14 @@ export function renderTopbar(actions) {
     || (state.workspace?.dirs?.result ? state.workspace.dirs.result.split(/[\\/]/).filter(Boolean).pop() : "")
     || "未打开工作区";
   const count = state.workspace?.counts?.all ?? 0;
+  const oc = state.workspace?.counts?.orphan_controls ?? 0;
+  const or = state.workspace?.counts?.orphan_results ?? 0;
+  const orphanPairable = oc > 0 && or > 0 ? Math.min(oc, or) : 0;
   const prog = aiSummary();
   const model = activeAiModel();
   const shortModel = model ? model.split("/").pop().slice(0, 16) : "未配置";
+  const canUndo = state.undoStack.length > 0;
+  const canRedo = state.redoStack.length > 0;
 
   host.innerHTML = `
     <div class="topbar-left">
@@ -65,6 +70,10 @@ export function renderTopbar(actions) {
         <button class="mode-tab ${state.mode === "gallery" ? "active" : ""}" data-mode="gallery" type="button" title="整理与筛选 (G)">
           ${icons.grid(13)}<span>整理</span>
         </button>
+        <button class="mode-tab ${state.mode === "pairing" ? "active" : ""}" data-mode="pairing" type="button" title="智能视觉配对 (M)">
+          ${icons.link(13)}<span>配对</span>
+          ${orphanPairable > 0 ? `<span class="mode-tab-badge" title="检测到 ${orphanPairable} 组待配对孤儿图">${orphanPairable}</span>` : ""}
+        </button>
         <button class="mode-tab ${state.mode === "workbench" ? "active" : ""}" data-mode="workbench" type="button" title="精标工作台 (D)">
           ${icons.annotate(13)}<span>标注</span>
         </button>
@@ -78,6 +87,10 @@ export function renderTopbar(actions) {
     </div>
 
     <div class="topbar-right">
+      <div class="topbar-undo-group">
+        <button class="icon-btn" type="button" id="topbarUndoBtn" title="${canUndo ? `撤销：${escapeHtml(state.undoStack[state.undoStack.length - 1].label)} (⌘Z)` : "无可撤销操作 (⌘Z)"}" ${canUndo ? "" : "disabled"}>${icons.undo(13)}</button>
+        <button class="icon-btn" type="button" id="topbarRedoBtn" title="${canRedo ? `重做：${escapeHtml(state.redoStack[state.redoStack.length - 1].label)} (⇧⌘Z)` : "无可重做操作 (⇧⌘Z)"}" ${canRedo ? "" : "disabled"}>${icons.redo(13)}</button>
+      </div>
       ${prog.busy ? `
         <div class="topbar-progress" title="后台任务运行中">
           <span>${escapeHtml(prog.label)}</span>
@@ -101,6 +114,8 @@ export function renderTopbar(actions) {
   host.querySelectorAll("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", () => actions.setMode(btn.dataset.mode));
   });
+  host.querySelector("#topbarUndoBtn")?.addEventListener("click", () => actions.undo());
+  host.querySelector("#topbarRedoBtn")?.addEventListener("click", () => actions.redo());
   host.querySelector("#openAiDrawerBtn")?.addEventListener("click", () => actions.openAiDrawer());
   host.querySelector("#topbarCaptionBtn")?.addEventListener("click", () => actions.captionCurrent());
   host.querySelector("#topbarStopBtn")?.addEventListener("click", () => actions.stopActiveJob());

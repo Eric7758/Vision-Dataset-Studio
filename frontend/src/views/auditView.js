@@ -2,6 +2,36 @@ import { apiGet, apiPost, imageUrl } from "../api/client.js";
 import { escapeHtml, formatRes, hasWorkspaceItems, state } from "../state/store.js";
 import { icons } from "../components/icons.js";
 import { toast } from "../components/toast.js";
+import { bindTurntableCompass, renderTurntableCompassHtml } from "../components/turntableCompass.js";
+
+function renderReadinessGauge(score, summary) {
+  const s = Math.max(0, Math.min(100, Number(score || 0)));
+  const r = 32;
+  const c = 2 * Math.PI * r;
+  const offset = c * (1 - s / 100);
+  const stroke = s >= 80 ? "var(--status-approved)" : (s >= 55 ? "var(--status-info)" : "var(--status-pending)");
+  const tierText = s >= 80 ? "训练就绪" : (s >= 55 ? "建议完善" : "需重点整理");
+
+  return `
+    <div class="readiness-card">
+      <div class="readiness-ring-wrap">
+        <svg viewBox="0 0 78 78" aria-label="数据集就绪度评分 ${s}">
+          <circle cx="39" cy="39" r="${r}" fill="none" stroke="var(--bg-elevated)" stroke-width="6" />
+          <circle cx="39" cy="39" r="${r}" fill="none" stroke="${stroke}" stroke-width="6"
+                  stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}" />
+        </svg>
+        <div class="readiness-ring-num">${s}<span>READY</span></div>
+      </div>
+      <div class="readiness-meta">
+        <div class="readiness-title">${tierText}</div>
+        <div class="readiness-sub">
+          平均锐度 <strong class="mono">${summary.avg_sharpness ?? "—"}</strong><br>
+          模糊预警 <strong class="mono" style="color:${summary.blurry_count ? "var(--status-rejected)" : "var(--status-approved)"}">${summary.blurry_count || 0}</strong> 项
+        </div>
+      </div>
+    </div>
+  `;
+}
 
 function renderBarPanel(title, rows, filterField, barClass = "") {
   const maxCount = rows.reduce((m, r) => Math.max(m, r.count || 0), 1);
@@ -37,7 +67,7 @@ export function renderAuditView(host, actions) {
       <div class="empty-studio">
         <div class="empty-card">
           <h1>数据质检与洞察</h1>
-          <p>加载数据集后可实时分析视角 / 设计阶段 / 车型分布均衡度，并通过 64-bit dHash 快速检出近似重复渲染图。</p>
+          <p>加载数据集后可实时评估 0–100 训练就绪度、360° 视角盲区雷达、物理锐度预警，并通过 64-bit dHash 快速检出近似重复渲染图。</p>
           <div class="empty-actions">
             <button class="btn btn-primary" type="button" id="audEmptyDemo">体验汽车设计示例集</button>
             <button class="btn" type="button" id="audEmptyOpen">打开本地目录</button>
@@ -66,7 +96,7 @@ export function renderAuditView(host, actions) {
         <div class="page-head">
           <div>
             <h1>数据集质检与分布洞察</h1>
-            <p>评估汽车造型视角覆盖均衡度、Caption 完备率，并清理近似重复样本避免过拟合。</p>
+            <p>评估汽车造型视角覆盖盲区、Caption 完备率、物理清晰度，并清理近似重复样本避免过拟合。</p>
           </div>
           <div class="form-row">
             <label class="field" style="flex-direction:row;align-items:center;gap:6px">
@@ -80,41 +110,55 @@ export function renderAuditView(host, actions) {
           </div>
         </div>
 
-        <div class="kpi-strip">
-          <button class="kpi-card" type="button" data-jump-filter="all">
-            <span class="kpi-label">可见总数</span>
-            <span class="kpi-value">${total}</span>
-            <span class="kpi-sub">已排除 ${s.excluded || 0}</span>
-          </button>
-          <button class="kpi-card" type="button" data-jump-filter="approved">
-            <span class="kpi-label">已通过</span>
-            <span class="kpi-value" style="color:var(--status-approved)">${s.approved || 0}</span>
-            <span class="kpi-sub">通过率 ${passRate}%</span>
-          </button>
-          <button class="kpi-card" type="button" data-jump-filter="all">
-            <span class="kpi-label">Caption 覆盖</span>
-            <span class="kpi-value">${s.captioned || 0}</span>
-            <span class="kpi-sub">覆盖率 ${capRate}%</span>
-          </button>
-          <button class="kpi-card" type="button" data-jump-filter="unannotated">
-            <span class="kpi-label">结构化属性</span>
-            <span class="kpi-value">${s.annotated || 0}</span>
-            <span class="kpi-sub">完整度 ${structRate}%</span>
-          </button>
-          <button class="kpi-card" type="button" data-jump-filter="no_txt">
-            <span class="kpi-label">缺失标注</span>
-            <span class="kpi-value" style="color:${s.missing_caption ? "var(--status-pending)" : "var(--text-primary)"}">${s.missing_caption || 0}</span>
-            <span class="kpi-sub">过短 (&lt;5词) ${s.short_captions || 0}</span>
-          </button>
-          <button class="kpi-card" type="button" data-jump-filter="res_mismatch">
-            <span class="kpi-label">分辨率异常</span>
-            <span class="kpi-value" style="color:${s.resolution_mismatch ? "var(--status-rejected)" : "var(--text-primary)"}">${s.resolution_mismatch || 0}</span>
-            <span class="kpi-sub">缺控制图 ${s.missing_control || 0}</span>
-          </button>
+        <div class="audit-hero-row">
+          ${renderReadinessGauge(s.readiness_score, s)}
+          <div class="kpi-strip">
+            <button class="kpi-card" type="button" data-jump-filter="all">
+              <span class="kpi-label">可见总数</span>
+              <span class="kpi-value">${total}</span>
+              <span class="kpi-sub">已排除 ${s.excluded || 0}</span>
+            </button>
+            <button class="kpi-card" type="button" data-jump-filter="approved">
+              <span class="kpi-label">已通过</span>
+              <span class="kpi-value" style="color:var(--status-approved)">${s.approved || 0}</span>
+              <span class="kpi-sub">通过率 ${passRate}%</span>
+            </button>
+            <button class="kpi-card" type="button" data-jump-filter="all">
+              <span class="kpi-label">Caption 覆盖</span>
+              <span class="kpi-value">${s.captioned || 0}</span>
+              <span class="kpi-sub">覆盖率 ${capRate}%</span>
+            </button>
+            <button class="kpi-card" type="button" data-jump-filter="unannotated">
+              <span class="kpi-label">结构化属性</span>
+              <span class="kpi-value">${s.annotated || 0}</span>
+              <span class="kpi-sub">完整度 ${structRate}%</span>
+            </button>
+            <button class="kpi-card" type="button" data-jump-filter="no_txt">
+              <span class="kpi-label">缺失标注</span>
+              <span class="kpi-value" style="color:${s.missing_caption ? "var(--status-pending)" : "var(--text-primary)"}">${s.missing_caption || 0}</span>
+              <span class="kpi-sub">过短 (&lt;5词) ${s.short_captions || 0}</span>
+            </button>
+            <button class="kpi-card" type="button" data-jump-filter="res_mismatch">
+              <span class="kpi-label">分辨率异常</span>
+              <span class="kpi-value" style="color:${s.resolution_mismatch ? "var(--status-rejected)" : "var(--text-primary)"}">${s.resolution_mismatch || 0}</span>
+              <span class="kpi-sub">缺控制图 ${s.missing_control || 0}</span>
+            </button>
+          </div>
         </div>
 
         <div class="dist-grid">
-          ${renderBarPanel("拍摄视角分布", d.viewpoint || [], "viewpoint", "info")}
+          <section class="audit-panel">
+            <div class="audit-panel-head">
+              <h2>360° 拍摄视角雷达 & 盲区检测</h2>
+              <span class="mono" style="font-size:11px;color:var(--text-muted)">点击节点筛选</span>
+            </div>
+            <div id="audRadarHost">
+              ${renderTurntableCompassHtml({
+                mode: "radar",
+                radarData: d.viewpoint_radar || [],
+              })}
+            </div>
+          </section>
           ${renderBarPanel("设计阶段分布", d.stage || [], "stage", "")}
           ${renderBarPanel("车型分类分布", d.body_type || [], "body_type", "")}
           ${renderBarPanel("画幅宽高比", d.aspect_ratios || [], "", "warn")}
@@ -183,6 +227,14 @@ export function renderAuditView(host, actions) {
               </div>
             </div>
           ` : ""}
+          ${(ci.blurry_names?.length) ? `
+            <div class="tax-block">
+              <span class="tax-label">模糊预警（锐度 &lt; 22，点击进入精标）</span>
+              <div class="issue-list">
+                ${ci.blurry_names.slice(0, 20).map((n) => `<button class="badge err" type="button" data-open-wb="${escapeHtml(n)}">${escapeHtml(n.split("/").pop())}</button>`).join("")}
+              </div>
+            </div>
+          ` : ""}
           ${(ci.top_tokens?.length) ? `
             <div class="tax-block">
               <span class="tax-label">高频描述短语 Top ${ci.top_tokens.length}</span>
@@ -208,6 +260,10 @@ export function renderAuditView(host, actions) {
       toast(`扫描完成：发现 ${state.duplicates.length} 组近似重复`, state.duplicates.length ? "warn" : "ok");
       renderAuditView(host, actions);
     } catch (err) { toast(err.message, "error"); }
+  });
+
+  bindTurntableCompass(host.querySelector("#audRadarHost"), (vpId) => {
+    actions.quickFilter({ viewpoint: vpId });
   });
 
   host.querySelectorAll("[data-jump-filter]").forEach((btn) => {

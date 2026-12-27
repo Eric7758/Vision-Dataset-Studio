@@ -1,7 +1,6 @@
 import { apiPost, imageUrl } from "../api/client.js";
 import {
   escapeHtml,
-  formatLabel,
   formatRes,
   hasWorkspaceItems,
   savePref,
@@ -10,8 +9,43 @@ import {
 import { icons } from "../components/icons.js";
 import { openConfirmModal, openPromptModal, showPopover } from "../components/modal.js";
 import { toast } from "../components/toast.js";
+import { bindTurntableCompass, renderTurntableCompassHtml } from "../components/turntableCompass.js";
+import {
+  attachFocalCropBox,
+  attachOpticalLoupe,
+  renderDiffHeatmapCanvas,
+  renderProportionGuidesSvg,
+  renderSobelContourCanvas,
+  renderZebraCanvas,
+} from "../components/opticalCanvas.js";
 
 let saveTimer = 0;
+let activeLoupeCleanup = null;
+let activeCropController = null;
+let telemetryListenerBound = false;
+
+export function cleanupOpticalEffects() {
+  if (activeLoupeCleanup) {
+    activeLoupeCleanup();
+    activeLoupeCleanup = null;
+  }
+  if (activeCropController) {
+    activeCropController.destroy();
+    activeCropController = null;
+  }
+  document.querySelector(".optical-loupe")?.remove();
+}
+
+function exposureLabelZh(label) {
+  const map = {
+    balanced: "均衡",
+    low_key: "暗调低光",
+    highlight_clip: "高光溢出",
+    dark: "偏暗",
+    bright: "偏亮",
+  };
+  return map[label] || "—";
+}
 
 function activeRolesFor(item) {
   const cc = state.workspace?.settings?.control_count ?? 1;
@@ -29,31 +63,132 @@ function approxWords(text) {
   return cjk > ascii ? Math.max(1, Math.round(cjk / 2) + ascii) : Math.max(1, ascii);
 }
 
+function renderTelemetryInner() {
+  const tel = state.telemetry;
+  if (!tel) {
+    return `<div style="font-size:11px;color:var(--text-muted)">正在分析 CMF 漆面色卡与画质遥测…</div>`;
+  }
+  const q = tel.quality || {};
+  const palette = Array.isArray(tel.palette) ? tel.palette : [];
+  const align = tel.alignment;
+  const sharpColor = (q.sharpness || 0) < 22 ? "var(--status-rejected)" : ((q.sharpness || 0) < 40 ? "var(--status-pending)" : "var(--status-approved)");
+  const alignColor = !align ? "var(--text-muted)" : (align.score >= 75 ? "var(--status-approved)" : (align.score >= 55 ? "var(--status-pending)" : "var(--status-rejected)"));
+
+  return `
+    ${palette.length ? `
+      <div class="cmf-swatch-row">
+        ${palette.map((sw) => `
+          <button class="cmf-swatch" type="button" data-cmf-prompt="${escapeHtml(sw.prompt_en)}"
+                  title="点击追加漆面描述至 Caption：${escapeHtml(sw.prompt_en)} (${sw.hex})">
+            <span class="cmf-swatch-color" style="background:${escapeHtml(sw.hex)}"></span>
+            <span class="cmf-swatch-name">${escapeHtml(sw.name_zh)}</span>
+            <span class="cmf-swatch-pct">${sw.pct}%</span>
+          </button>
+        `).join("")}
+      </div>
+    ` : ""}
+    <div class="telemetry-metrics">
+      <div class="tel-cell">
+        <span class="tel-label">锐度指数</span>
+        <span class="tel-val" style="color:${sharpColor}">${q.sharpness ?? "—"}</span>
+      </div>
+      <div class="tel-cell">
+        <span class="tel-label">曝光状态</span>
+        <span class="tel-val" style="font-size:10.5px">${exposureLabelZh(q.exposure_label)}</span>
+      </div>
+      <div class="tel-cell">
+        <span class="tel-label">${align ? "对齐度" : "就绪度"}</span>
+        <span class="tel-val" style="color:${align ? alignColor : "var(--status-info)"}">${align ? `${align.score.toFixed(1)}%` : `${tel.readiness_score ?? 0}`}</span>
+      </div>
+    </div>
+  `;
+}
+
+function renderOpticalSubbar(item) {
+  const opt = state.optical;
+  const hasC1 = Boolean(item?.exists?.control1);
+  const hasRes = Boolean(item?.exists?.result);
+  const isOverlay = state.viewMode === "overlay";
+
+  return `
+    <div class="optical-subbar">
+      <div class="optical-subbar-group">
+        <button class="opt-btn cyan ${opt.loupe ? "active" : ""}" type="button" id="optLoupeBtn" title="3× 光学放大镜 (L)">${icons.loupe(12)}<span>放大镜</span></button>
+        <button class="opt-btn ${opt.zebra ? "active" : ""}" type="button" id="optZebraBtn" title="Alias 等照度斑马线 (Z)">${icons.zebra(12)}<span>斑马线</span></button>
+        <button class="opt-btn ${opt.shadowLift ? "active" : ""}" type="button" id="optLiftBtn" title="暗部提亮 +1.5EV"><span>暗部提亮</span></button>
+        <button class="opt-btn ${opt.guides ? "active" : ""}" type="button" id="optGuidesBtn" title="三分法与中轴比例线 (R)">${icons.ruleGrid(12)}<span>比例线</span></button>
+        <button class="opt-btn ${opt.cropMode ? "active" : ""}" type="button" id="optCropBtn" title="非破坏性配对裁切框 (C)" ${!hasRes && !hasC1 ? "disabled" : ""}>${icons.crop(12)}<span>裁切框</span></button>
+      </div>
+
+      <div class="optical-subbar-group">
+        ${isOverlay && hasC1 && hasRes ? `
+          ${["cyan", "amber", "white"].map((col) => {
+            const hex = col === "cyan" ? "#38bdf8" : (col === "amber" ? "#f59e0b" : "#f1f5f9");
+            return `<button class="opt-swatch-dot ${opt.overlayColor === col ? "active" : ""}" type="button" data-ov-color="${col}" style="background:${hex}" title="轮廓色：${col}"></button>`;
+          }).join("")}
+          <input class="opt-range" id="optOverlayOpacity" type="range" min="0" max="100" value="${opt.overlayOpacity}" title="叠影透明度" />
+          <span class="mono" style="font-size:10px;color:var(--text-muted);min-width:28px" id="optOverlayPct">${opt.overlayOpacity}%</span>
+          <button class="opt-btn ${opt.diffHeatmap ? "active" : ""}" type="button" id="optDiffBtn" title="切换边缘差异热力图"><span>差异热力</span></button>
+        ` : ""}
+        ${opt.cropMode ? `
+          <div class="segmented" style="height:22px" id="optCropPresetSeg">
+            ${[[0, "自由"], [16 / 9, "16:9"], [3 / 2, "3:2"], [4 / 3, "4:3"], [1, "1:1"]].map(([val, lbl]) => `
+              <button type="button" data-aspect="${val}" class="${Math.abs(opt.cropAspect - val) < 0.01 ? "active" : ""}" style="height:18px;padding:0 5px;font-size:10px">${lbl}</button>
+            `).join("")}
+          </div>
+          <button class="btn btn-primary btn-sm" type="button" id="optCropSaveBtn" style="height:22px;padding:0 8px;font-size:10.5px">保存裁切</button>
+          ${item?.focal_crop ? `<button class="btn btn-danger btn-sm" type="button" id="optCropClearBtn" style="height:22px;padding:0 7px;font-size:10.5px">清除</button>` : ""}
+          <button class="btn btn-sm" type="button" id="optCropCancelBtn" style="height:22px;padding:0 7px;font-size:10.5px">取消</button>
+        ` : ""}
+      </div>
+    </div>
+  `;
+}
+
 function renderStageContent(item) {
   const hasRes = Boolean(item.exists?.result);
   const hasC1 = Boolean(item.exists?.control1);
   const refresh = state.imageVersion;
+  const opt = state.optical;
+  const liftCls = opt.shadowLift ? "shadow-lift" : "";
+  const cropBadge = !opt.cropMode && item.focal_crop ? `<span class="crop-badge-saved">已设非破坏性裁切</span>` : "";
 
   if (state.peekControl && hasC1) {
     return `
       <div class="stage-single">
         <span class="stage-corner-tag left">瞬时对比 · Control 1</span>
         <div class="stage-img-transform" id="stageTransform" style="transform:translate(${state.panX}px,${state.panY}px) scale(${state.zoom})">
-          <img src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1" />
+          <img src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1" crossorigin="anonymous" />
         </div>
       </div>
     `;
   }
 
-  if (state.viewMode === "curtain" && hasRes && hasC1) {
+  if (state.viewMode === "overlay" && hasRes && hasC1) {
+    return `
+      <div class="optical-frame" id="opticalFrame">
+        ${cropBadge}
+        <span class="stage-corner-tag left">${opt.diffHeatmap ? "差异热力图" : "Sobel 轮廓叠影"} · ${opt.overlayOpacity}%</span>
+        <img class="optical-base-img ${liftCls}" id="opticalBaseImg" src="${imageUrl("result", item.name, { refresh })}" alt="Result" crossorigin="anonymous" />
+        <canvas class="optical-canvas-layer" id="wbOverlayCanvas"></canvas>
+        ${opt.zebra ? `<canvas class="optical-canvas-layer" id="wbZebraCanvas"></canvas>` : ""}
+        ${opt.guides ? renderProportionGuidesSvg() : ""}
+      </div>
+    `;
+  }
+
+  if (state.viewMode === "curtain" && hasRes && hasC1 && !opt.cropMode) {
     const pct = Math.max(0, Math.min(100, state.curtainPos));
     return `
       <div class="curtain-frame" id="curtainFrame">
+        ${cropBadge}
         <span class="stage-corner-tag left">Control 1 草图</span>
         <span class="stage-corner-tag right">Result 效果图</span>
-        <img class="curtain-img" id="curtainBaseImg" src="${imageUrl("result", item.name, { refresh })}" alt="Result" />
-        <img class="curtain-img" id="curtainTopImg" src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1"
+        <img class="curtain-img ${liftCls}" id="curtainBaseImg" src="${imageUrl("result", item.name, { refresh })}" alt="Result" crossorigin="anonymous" />
+        <img class="curtain-img" id="curtainTopImg" src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1" crossorigin="anonymous"
              style="clip-path: inset(0 ${100 - pct}% 0 0)" />
+        ${opt.zebra ? `<canvas class="optical-canvas-layer" id="wbZebraCanvas"></canvas>` : ""}
+        ${opt.guides ? renderProportionGuidesSvg() : ""}
         <div class="curtain-divider" id="curtainDivider" style="left:${pct}%">
           <div class="curtain-handle" title="拖动对比草图与效果图">${icons.arrowsH(13)}</div>
         </div>
@@ -61,7 +196,7 @@ function renderStageContent(item) {
     `;
   }
 
-  if (state.viewMode === "compare" || (state.viewMode === "grid" && activeRolesFor(item).length >= 2)) {
+  if ((state.viewMode === "compare" || (state.viewMode === "grid" && activeRolesFor(item).length >= 2)) && !opt.cropMode) {
     const roles = state.viewMode === "compare"
       ? (hasC1 && hasRes ? ["control1", "result"] : activeRolesFor(item))
       : activeRolesFor(item);
@@ -71,20 +206,29 @@ function renderStageContent(item) {
         ${roles.map((r) => `
           <div class="stage-cell">
             <span class="stage-cell-meta">${roleLabels[r] || r} · ${escapeHtml(formatRes(item.resolution?.[r]))}</span>
-            <img src="${imageUrl(r, item.name, { refresh })}" alt="${r}" />
+            <img class="${r === "result" ? liftCls : ""}" src="${imageUrl(r, item.name, { refresh })}" alt="${r}" crossorigin="anonymous" />
           </div>
         `).join("")}
       </div>
     `;
   }
 
-  // Default single view
+  // Default single view (also hosts interactive crop box cleanly)
   const role = hasRes ? "result" : (hasC1 ? "control1" : "");
   if (!role) return `<div class="stage-empty-slot">该条目没有可用图片</div>`;
+  const overlayFallbackTag = state.viewMode === "overlay" && !hasC1
+    ? `<span class="stage-corner-tag left">缺少 Control 1，已回退单图预览</span>`
+    : "";
   return `
     <div class="stage-single" id="stageSingle">
-      <div class="stage-img-transform" id="stageTransform" style="transform:translate(${state.panX}px,${state.panY}px) scale(${state.zoom})">
-        <img src="${imageUrl(role, item.name, { refresh })}" alt="${escapeHtml(item.name)}" />
+      <div class="optical-frame" id="opticalFrame">
+        ${cropBadge}
+        ${overlayFallbackTag}
+        <div class="stage-img-transform" id="stageTransform" style="position:relative;display:inline-grid;place-items:center;transform:translate(${state.panX}px,${state.panY}px) scale(${state.zoom})">
+          <img class="optical-base-img ${liftCls}" id="opticalBaseImg" style="grid-area:1/1" src="${imageUrl(role, item.name, { refresh })}" alt="${escapeHtml(item.name)}" crossorigin="anonymous" />
+          ${opt.zebra ? `<canvas class="optical-canvas-layer" id="wbZebraCanvas" style="grid-area:1/1"></canvas>` : ""}
+        </div>
+        ${opt.guides ? renderProportionGuidesSvg() : ""}
       </div>
     </div>
   `;
@@ -121,6 +265,16 @@ function renderInspector(item) {
 
     <section class="insp-section">
       <div class="insp-head">
+        <span class="insp-title">CMF 漆面色卡 & 物理画质</span>
+        <span class="mono" style="font-size:9.5px;color:var(--text-muted)">点击色卡追加词条</span>
+      </div>
+      <div class="telemetry-card" id="wbTelemetryHost">
+        ${renderTelemetryInner()}
+      </div>
+    </section>
+
+    <section class="insp-section">
+      <div class="insp-head">
         <span class="insp-title">汽车设计属性</span>
         <div class="form-row" style="gap:4px">
           <button class="btn btn-sm" type="button" id="wbInferBtn" title="本地规则推测">推测</button>
@@ -131,6 +285,20 @@ function renderInspector(item) {
       ${(state.singleFields || []).map((field) => {
         const cfg = tax[field];
         if (!cfg) return "";
+        if (field === "viewpoint") {
+          return `
+            <div class="tax-block">
+              <span class="tax-label">${escapeHtml(cfg.label_zh)}（360° 影棚转台罗盘）</span>
+              <div id="wbCompassHost">
+                ${renderTurntableCompassHtml({
+                  mode: "interactive",
+                  selectedId: auto.viewpoint || "",
+                  taxonomyOptions: cfg.options,
+                })}
+              </div>
+            </div>
+          `;
+        }
         return `
           <div class="tax-block">
             <span class="tax-label">${escapeHtml(cfg.label_zh)}</span>
@@ -213,7 +381,75 @@ function renderInspector(item) {
   `;
 }
 
+function appendPhraseToCaption(phrase, actions, label = "追加短语") {
+  const prev = state.captionDraft || "";
+  const trimmed = prev.trim();
+  if (trimmed.toLowerCase().includes(phrase.toLowerCase())) {
+    toast("Caption 中已包含该描述", "info", 1200);
+    return;
+  }
+  const next = trimmed ? `${trimmed.replace(/[,，.。;\s]+$/, "")}, ${phrase}` : phrase;
+  applyCaptionChange(next, prev, actions, label);
+}
+
+function applyCaptionChange(next, prev, actions, undoLabel = "Caption 修改") {
+  const capBox = document.querySelector("#wbCaptionInput");
+  if (capBox) capBox.value = next;
+  state.captionDraft = next;
+  refreshPhraseChipsOnly(next);
+  scheduleSaveCaption();
+  if (actions && prev !== next) {
+    const targetName = state.currentName;
+    actions.pushUndo({
+      label: undoLabel,
+      undo: async () => {
+        await apiPost("/item/save", { name: targetName, text: prev });
+        if (state.currentName === targetName) {
+          state.captionDraft = prev;
+          state.captionSaved = prev;
+          const b = document.querySelector("#wbCaptionInput");
+          if (b) b.value = prev;
+          refreshPhraseChipsOnly(prev);
+          updateSaveIndicator("saved");
+        }
+      },
+      redo: async () => {
+        await apiPost("/item/save", { name: targetName, text: next });
+        if (state.currentName === targetName) {
+          state.captionDraft = next;
+          state.captionSaved = next;
+          const b = document.querySelector("#wbCaptionInput");
+          if (b) b.value = next;
+          refreshPhraseChipsOnly(next);
+          updateSaveIndicator("saved");
+        }
+      },
+    });
+  }
+}
+
+function bindTelemetrySwatches(container, actions) {
+  container?.querySelectorAll("[data-cmf-prompt]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      appendPhraseToCaption(btn.dataset.cmfPrompt, actions, "追加 CMF 漆面色");
+      toast(`已追加漆面词：${btn.dataset.cmfPrompt}`, "ok", 1400);
+    });
+  });
+}
+
 export function renderWorkbenchView(host, actions) {
+  cleanupOpticalEffects();
+
+  if (!telemetryListenerBound) {
+    telemetryListenerBound = true;
+    window.addEventListener("vds:telemetry-updated", () => {
+      const telHost = document.querySelector("#wbTelemetryHost");
+      if (!telHost) return;
+      telHost.innerHTML = renderTelemetryInner();
+      bindTelemetrySwatches(telHost, actions);
+    });
+  }
+
   if (!hasWorkspaceItems()) {
     host.innerHTML = `
       <div class="empty-studio">
@@ -280,6 +516,7 @@ export function renderWorkbenchView(host, actions) {
             <div class="segmented" id="wbViewModeSeg">
               <button type="button" data-vm="single" class="${state.viewMode === "single" ? "active" : ""}">单图</button>
               <button type="button" data-vm="curtain" class="${state.viewMode === "curtain" ? "active" : ""}" title="草图与效果图卷帘对比">卷帘</button>
+              <button type="button" data-vm="overlay" class="${state.viewMode === "overlay" ? "active" : ""}" title="Sobel 轮廓叠影与热力图 (O)">叠影</button>
               <button type="button" data-vm="compare" class="${state.viewMode === "compare" ? "active" : ""}">并排</button>
               <button type="button" data-vm="grid" class="${state.viewMode === "grid" ? "active" : ""}">多图</button>
             </div>
@@ -288,6 +525,8 @@ export function renderWorkbenchView(host, actions) {
             ${state.inspectorCollapsed ? `<button class="icon-btn" type="button" id="wbExpandInsp" title="展开精标栏 (])">${icons.panelRight(13)}</button>` : ""}
           </div>
         </div>
+
+        ${item ? renderOpticalSubbar(item) : ""}
 
         <div class="canvas-stage" id="wbCanvasStage">
           ${item ? renderStageContent(item) : `<div class="stage-empty-slot">请从左侧队列选择条目</div>`}
@@ -313,13 +552,57 @@ export function renderWorkbenchView(host, actions) {
  * 局部刷新中央画布（用于按住 Space 瞬时对比控制图时避免重建右侧编辑器）
  */
 export function updateCanvasStageOnly() {
+  cleanupOpticalEffects();
   const stage = document.querySelector("#wbCanvasStage");
   if (!stage || !state.currentItem) return;
   stage.innerHTML = renderStageContent(state.currentItem);
-  bindCanvasInteractions(stage);
+  bindCanvasInteractions(stage, state.currentItem);
 }
 
-function bindCanvasInteractions(stage) {
+function bindCanvasInteractions(stage, item) {
+  const opt = state.optical;
+  const refresh = state.imageVersion;
+
+  // Render Sobel contour overlay or diff heatmap canvas
+  const ovCanvas = stage.querySelector("#wbOverlayCanvas");
+  if (ovCanvas && item?.exists?.control1 && item?.exists?.result) {
+    const cUrl = imageUrl("control1", item.name, { refresh });
+    const rUrl = imageUrl("result", item.name, { refresh });
+    const op = opt.overlayOpacity / 100;
+    if (opt.diffHeatmap) {
+      renderDiffHeatmapCanvas(ovCanvas, cUrl, rUrl, { opacity: op });
+    } else {
+      renderSobelContourCanvas(ovCanvas, cUrl, { color: opt.overlayColor, opacity: op });
+    }
+  }
+
+  // Render Alias/CAS zebra isophote inspection canvas
+  const zebraCanvas = stage.querySelector("#wbZebraCanvas");
+  if (zebraCanvas && item) {
+    const role = item.exists?.result ? "result" : "control1";
+    renderZebraCanvas(zebraCanvas, imageUrl(role, item.name, { refresh }));
+  }
+
+  // Attach interactive non-destructive focal_crop box
+  const optFrame = stage.querySelector("#opticalFrame");
+  if (opt.cropMode && optFrame && item) {
+    activeCropController = attachFocalCropBox(optFrame, item.focal_crop, {
+      aspect: opt.cropAspect,
+    });
+  }
+
+  // Attach 3× optical loupe (synced with overlay canvas if present)
+  if (opt.loupe && !opt.cropMode) {
+    const baseImg = stage.querySelector("#opticalBaseImg") || stage.querySelector("#curtainBaseImg");
+    const targetBox = stage.querySelector("#opticalFrame") || stage.querySelector("#curtainFrame");
+    if (baseImg && targetBox) {
+      activeLoupeCleanup = attachOpticalLoupe(targetBox, baseImg, {
+        zoom: 3,
+        overlayCanvas: ovCanvas || null,
+      });
+    }
+  }
+
   // Split curtain drag
   const frame = stage.querySelector("#curtainFrame");
   const topImg = stage.querySelector("#curtainTopImg");
@@ -357,7 +640,7 @@ function bindCanvasInteractions(stage) {
   // Single image zoom & pan
   const single = stage.querySelector("#stageSingle");
   const tx = stage.querySelector("#stageTransform");
-  if (single && tx) {
+  if (single && tx && !opt.cropMode) {
     const apply = () => {
       tx.style.transform = `translate(${state.panX}px,${state.panY}px) scale(${state.zoom})`;
       const zr = document.querySelector("#wbZoomResetBtn");
@@ -478,12 +761,83 @@ function bindWorkbenchEvents(host, actions, item) {
   host.querySelectorAll("#wbViewModeSeg button").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.viewMode = btn.dataset.vm;
+      state.optical.cropMode = false;
       state.zoom = 1;
       state.panX = 0;
       state.panY = 0;
       savePref("viewMode", state.viewMode);
       renderWorkbenchView(host, actions);
     });
+  });
+
+  // Optical subbar bindings
+  host.querySelector("#optLoupeBtn")?.addEventListener("click", () => actions.toggleOptical("loupe"));
+  host.querySelector("#optZebraBtn")?.addEventListener("click", () => actions.toggleOptical("zebra"));
+  host.querySelector("#optLiftBtn")?.addEventListener("click", () => actions.toggleOptical("shadowLift"));
+  host.querySelector("#optGuidesBtn")?.addEventListener("click", () => actions.toggleOptical("guides"));
+  host.querySelector("#optCropBtn")?.addEventListener("click", () => {
+    state.optical.cropMode = !state.optical.cropMode;
+    if (state.optical.cropMode) {
+      state.zoom = 1;
+      state.panX = 0;
+      state.panY = 0;
+    }
+    renderWorkbenchView(host, actions);
+  });
+
+  host.querySelectorAll("[data-ov-color]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.optical.overlayColor = btn.dataset.ovColor;
+      renderWorkbenchView(host, actions);
+    });
+  });
+
+  const ovRange = host.querySelector("#optOverlayOpacity");
+  const ovPct = host.querySelector("#optOverlayPct");
+  ovRange?.addEventListener("input", () => {
+    state.optical.overlayOpacity = Number(ovRange.value);
+    if (ovPct) ovPct.textContent = `${ovRange.value}%`;
+    const ovCanvas = host.querySelector("#wbOverlayCanvas");
+    if (ovCanvas && item?.exists?.control1 && item?.exists?.result) {
+      const cUrl = imageUrl("control1", item.name, { refresh: state.imageVersion });
+      const rUrl = imageUrl("result", item.name, { refresh: state.imageVersion });
+      if (state.optical.diffHeatmap) {
+        renderDiffHeatmapCanvas(ovCanvas, cUrl, rUrl, { opacity: state.optical.overlayOpacity / 100 });
+      } else {
+        renderSobelContourCanvas(ovCanvas, cUrl, { color: state.optical.overlayColor, opacity: state.optical.overlayOpacity / 100 });
+      }
+    }
+  });
+
+  host.querySelector("#optDiffBtn")?.addEventListener("click", () => actions.toggleOptical("diffHeatmap"));
+
+  host.querySelectorAll("#optCropPresetSeg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const asp = Number(btn.dataset.aspect) || 0;
+      state.optical.cropAspect = asp;
+      host.querySelectorAll("#optCropPresetSeg button").forEach((b) => b.classList.toggle("active", b === btn));
+      if (activeCropController) activeCropController.setAspect(asp);
+    });
+  });
+
+  host.querySelector("#optCropSaveBtn")?.addEventListener("click", async () => {
+    if (!item || !activeCropController) return;
+    const crop = activeCropController.getCrop();
+    state.optical.cropMode = false;
+    await actions.updateItemAnnotation(item.name, { focal_crop: crop, focal_crop_set: true }, { undoLabel: "保存配对裁切框" });
+    toast("已保存非破坏性裁切框（导出时同步裁切控制图与效果图）", "ok");
+  });
+
+  host.querySelector("#optCropClearBtn")?.addEventListener("click", async () => {
+    if (!item) return;
+    state.optical.cropMode = false;
+    await actions.updateItemAnnotation(item.name, { focal_crop: null, focal_crop_set: true }, { undoLabel: "清除裁切框" });
+    toast("已清除裁切框", "ok");
+  });
+
+  host.querySelector("#optCropCancelBtn")?.addEventListener("click", () => {
+    state.optical.cropMode = false;
+    renderWorkbenchView(host, actions);
   });
 
   host.querySelector("#wbZoomResetBtn")?.addEventListener("click", () => {
@@ -496,13 +850,22 @@ function bindWorkbenchEvents(host, actions, item) {
   });
 
   const stage = host.querySelector("#wbCanvasStage");
-  if (stage) bindCanvasInteractions(stage);
+  if (stage) bindCanvasInteractions(stage, item);
 
   // Scroll active filmstrip item into view
   const activeFilm = host.querySelector(".film-item.active");
   if (activeFilm) activeFilm.scrollIntoView({ block: "nearest" });
 
   if (!item) return;
+
+  // CMF swatch clicks
+  bindTelemetrySwatches(host.querySelector("#wbTelemetryHost"), actions);
+
+  // 360° turntable compass viewpoint clicks
+  bindTurntableCompass(host.querySelector("#wbCompassHost"), (vpId) => {
+    const cur = item.automotive?.viewpoint || "";
+    actions.updateItemAnnotation(item.name, { automotive: { viewpoint: cur === vpId ? "" : vpId } }, { undoLabel: "视角属性" });
+  });
 
   host.querySelector("#wbRenameBtn")?.addEventListener("click", async () => {
     const newBase = await openPromptModal({ title: "重命名条目", message: "将同步重命名所有控制图、结果图与同名 .txt 文件。", defaultValue: item.name.split("/").pop() });
@@ -588,7 +951,7 @@ function bindWorkbenchEvents(host, actions, item) {
     }
     window.clearTimeout(notesTimer);
     notesTimer = window.setTimeout(() => {
-      actions.updateItemAnnotation(item.name, { automotive: { notes: notesInput.value } }, { silentRerender: true });
+      actions.updateItemAnnotation(item.name, { automotive: { notes: notesInput.value } }, { silentRerender: true, recordUndo: false });
     }, 450);
   });
 
@@ -603,15 +966,36 @@ function bindWorkbenchEvents(host, actions, item) {
   host.querySelector("#wbAiExtractBtn")?.addEventListener("click", () => actions.aiExtractCurrent());
 
   const compile = async (lang, mode) => {
+    const prevText = state.captionDraft || "";
     try {
       const res = await apiPost("/automotive/item/compile-caption", { name: item.name, lang, mode, save: true });
       state.currentItem = res.item;
-      state.captionDraft = res.caption || "";
-      state.captionSaved = state.captionDraft;
+      const nextText = res.caption || "";
+      state.captionDraft = nextText;
+      state.captionSaved = nextText;
       const box = host.querySelector("#wbCaptionInput");
-      if (box) box.value = state.captionDraft;
-      refreshPhraseChipsOnly(state.captionDraft);
+      if (box) box.value = nextText;
+      refreshPhraseChipsOnly(nextText);
       updateSaveIndicator("saved");
+      actions.pushUndo({
+        label: `合成 ${lang === "zh" ? "中文" : "EN"} Caption`,
+        undo: async () => {
+          await apiPost("/item/save", { name: item.name, text: prevText });
+          if (state.currentName === item.name) {
+            state.captionDraft = prevText; state.captionSaved = prevText;
+            const b = document.querySelector("#wbCaptionInput"); if (b) b.value = prevText;
+            refreshPhraseChipsOnly(prevText); updateSaveIndicator("saved");
+          }
+        },
+        redo: async () => {
+          await apiPost("/item/save", { name: item.name, text: nextText });
+          if (state.currentName === item.name) {
+            state.captionDraft = nextText; state.captionSaved = nextText;
+            const b = document.querySelector("#wbCaptionInput"); if (b) b.value = nextText;
+            refreshPhraseChipsOnly(nextText); updateSaveIndicator("saved");
+          }
+        },
+      });
       toast(`已合成并保存 ${lang === "zh" ? "中文" : "英文"} Caption`, "ok");
     } catch (err) { toast(err.message, "error"); }
   };
@@ -633,26 +1017,16 @@ function bindWorkbenchEvents(host, actions, item) {
   // Delete phrase chips
   host.querySelectorAll("[data-del-seg]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      const segments = String(state.captionDraft || "").split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+      const prev = state.captionDraft || "";
+      const segments = prev.split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
       const next = segments.filter((_, i) => i !== Number(btn.dataset.delSeg)).join(", ");
-      if (capBox) capBox.value = next;
-      state.captionDraft = next;
-      refreshPhraseChipsOnly(next);
-      scheduleSaveCaption();
+      applyCaptionChange(next, prev, actions, "移除短语");
     });
   });
 
   // Quick phrases
   host.querySelectorAll("[data-quick-phrase]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const phrase = btn.dataset.quickPhrase;
-      const cur = (state.captionDraft || "").trim();
-      const next = cur ? `${cur.replace(/[,，\s]+$/, "")}, ${phrase}` : phrase;
-      if (capBox) capBox.value = next;
-      state.captionDraft = next;
-      refreshPhraseChipsOnly(next);
-      scheduleSaveCaption();
-    });
+    btn.addEventListener("click", () => appendPhraseToCaption(btn.dataset.quickPhrase, actions, "追加快捷短语"));
   });
 
   host.querySelector("#wbAddQuickBtn")?.addEventListener("click", async () => {
@@ -698,12 +1072,7 @@ function bindWorkbenchEvents(host, actions, item) {
           `).join("") : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:11px">暂无短语</div>`;
           list.querySelectorAll("[data-seg]").forEach((row) => {
             row.addEventListener("click", () => {
-              const cur = (state.captionDraft || "").trim();
-              const next = cur ? `${cur.replace(/[,，\s]+$/, "")}, ${row.dataset.seg}` : row.dataset.seg;
-              if (capBox) capBox.value = next;
-              state.captionDraft = next;
-              refreshPhraseChipsOnly(next);
-              scheduleSaveCaption();
+              appendPhraseToCaption(row.dataset.seg, actions, "插入词库短语");
               close();
             });
           });

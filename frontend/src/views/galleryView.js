@@ -184,12 +184,14 @@ export function renderGalleryView(host, actions) {
                 return `
                   <article class="thumb-card ${selected ? "selected" : ""}" data-name="${escapeHtml(item.name)}">
                     <div class="thumb-media" data-open="${escapeHtml(item.name)}">
-                      <img src="${src}" loading="lazy" alt="${escapeHtml(shortName)}" />
+                      <img src="${src}" loading="lazy" alt="${escapeHtml(shortName)}" data-card-img="${escapeHtml(item.name)}" data-res-src="${src}" data-ctrl-src="${item.exists?.control1 ? imageUrl("control1", item.name, { thumb: true, width: 520, height: 325, refresh: state.imageVersion }) : ""}" />
                       <button class="thumb-check" type="button" data-check="${escapeHtml(item.name)}" aria-label="选中">${icons.check(12)}</button>
                       <div class="thumb-quick-actions">
                         <button class="thumb-quick-btn approve" type="button" data-quick="approved" data-qname="${escapeHtml(item.name)}" title="通过 (P)">${icons.check(12)}</button>
                         <button class="thumb-quick-btn reject" type="button" data-quick="rejected" data-qname="${escapeHtml(item.name)}" title="剔除 (X)">${icons.x(12)}</button>
                       </div>
+                      ${item.focal_crop ? `<span class="thumb-crop-dot">CROP</span>` : ""}
+                      ${item.exists?.control1 && item.exists?.result ? `<button class="thumb-peek-btn" type="button" data-peek="${escapeHtml(item.name)}" title="切换预览草图 (Control 1)">${icons.peek(12)}</button>` : ""}
                     </div>
                     <div class="thumb-info">
                       <div class="thumb-name-row">
@@ -348,29 +350,98 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
     });
   });
 
+  // Sketch peek micro-toggle directly on gallery card
+  host.querySelectorAll("[data-peek]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const targetName = btn.dataset.peek;
+      const img = btn.closest(".thumb-media")?.querySelector(`img[data-card-img="${CSS.escape(targetName)}"]`);
+      if (!img || !img.dataset.ctrlSrc) return;
+      const nextPeeking = !btn.classList.contains("peeking");
+      btn.classList.toggle("peeking", nextPeeking);
+      img.src = nextPeeking ? img.dataset.ctrlSrc : img.dataset.resSrc;
+      btn.title = nextPeeking ? "返回效果图 (Result)" : "切换预览草图 (Control 1)";
+    });
+  });
+
   // Batch bar handlers
   const names = () => Array.from(state.selection);
+
+  const previewCompileText = (item, lang, mode, triggerWord, overwriteMode) => {
+    const existing = String(item.caption_preview || "").trim();
+    if (overwriteMode === "skip" && existing) return { before: existing, after: "（跳过已有标注）", skipped: true };
+    const auto = item.automotive || {};
+    const tax = state.taxonomy || {};
+    const getLabel = (field, id) => {
+      const opt = tax[field]?.options?.find((o) => o.id === id);
+      if (!opt) return "";
+      if (mode === "tag") return lang === "zh" ? opt.zh : opt.en;
+      return lang === "zh" ? (opt.prompt_zh || opt.zh) : (opt.prompt_en || opt.en);
+    };
+    const parts = [];
+    if (triggerWord) parts.push(triggerWord);
+    for (const f of ["body_type", "stage", "viewpoint", "lighting"]) {
+      const v = getLabel(f, auto[f]);
+      if (v) parts.push(v);
+    }
+    for (const f of ["style_tags", "cmf_features"]) {
+      const list = Array.isArray(auto[f]) ? auto[f] : [];
+      list.slice(0, 3).forEach((id) => {
+        const v = getLabel(f, id);
+        if (v) parts.push(v);
+      });
+    }
+    if (auto.notes) parts.push(auto.notes.trim());
+    let compiled = "";
+    if (mode === "edit_pair") {
+      const body = parts.filter((p) => p !== triggerWord).join(", ") || "automotive design render";
+      compiled = `${triggerWord ? `${triggerWord}, ` : ""}Transform the control sketch into ${body}`;
+    } else if (mode === "tag") {
+      compiled = parts.join(", ");
+    } else {
+      compiled = parts.join(lang === "zh" ? "，" : ", ");
+    }
+    if (!compiled) compiled = "（尚无结构化属性）";
+    const after = overwriteMode === "append" && existing ? `${existing}, ${compiled}` : compiled;
+    return { before: existing || "（空）", after, skipped: false };
+  };
+
+  const applyBatchStatus = async (targetNames, nextStatus, label) => {
+    if (!targetNames.length) return;
+    const prevGroups = {};
+    targetNames.forEach((n) => {
+      const row = state.items.find((x) => x.name === n);
+      const prevSt = row?.status || "pending";
+      if (!prevGroups[prevSt]) prevGroups[prevSt] = [];
+      prevGroups[prevSt].push(n);
+    });
+    try {
+      const res = await apiPost("/automotive/batch/annotate", { names: targetNames, status: nextStatus });
+      actions.pushUndo({
+        label,
+        undo: async () => {
+          for (const [st, list] of Object.entries(prevGroups)) {
+            await apiPost("/automotive/batch/annotate", { names: list, status: st });
+          }
+          await actions.refreshItems();
+        },
+        redo: async () => {
+          await apiPost("/automotive/batch/annotate", { names: targetNames, status: nextStatus });
+          await actions.refreshItems();
+        },
+      });
+      toast(`${label} ${res.changed} 项`, "ok");
+      await actions.refreshItems();
+    } catch (err) { toast(err.message, "error"); }
+  };
 
   host.querySelector("#batchClearSel")?.addEventListener("click", () => {
     state.selection.clear();
     renderGalleryView(host, actions);
   });
 
-  host.querySelector("#batchApproveBtn")?.addEventListener("click", async () => {
-    try {
-      const res = await apiPost("/automotive/batch/annotate", { names: names(), status: "approved" });
-      toast(`已通过 ${res.changed} 项`, "ok");
-      await actions.refreshItems();
-    } catch (err) { toast(err.message, "error"); }
-  });
-
-  host.querySelector("#batchRejectBtn")?.addEventListener("click", async () => {
-    try {
-      const res = await apiPost("/automotive/batch/annotate", { names: names(), status: "rejected" });
-      toast(`已剔除 ${res.changed} 项`, "ok");
-      await actions.refreshItems();
-    } catch (err) { toast(err.message, "error"); }
-  });
+  host.querySelector("#batchApproveBtn")?.addEventListener("click", () => applyBatchStatus(names(), "approved", "批量通过"));
+  host.querySelector("#batchRejectBtn")?.addEventListener("click", () => applyBatchStatus(names(), "rejected", "批量剔除"));
 
   host.querySelector("#batchInferBtn")?.addEventListener("click", async () => {
     try {
@@ -381,9 +452,11 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
   });
 
   host.querySelector("#batchCompileBtn")?.addEventListener("click", async () => {
+    const selItems = names().slice(0, 4).map((n) => state.items.find((x) => x.name === n)).filter(Boolean);
     openModal({
       title: `批量合成 Caption（${names().length} 项）`,
       confirmText: "开始合成",
+      wide: true,
       bodyHtml: `
         <div class="form-grid-2">
           <label class="field"><span>语言</span><select id="bcLang"><option value="en">English</option><option value="zh">简体中文</option></select></label>
@@ -391,7 +464,37 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
           <label class="field"><span>已有标注处理</span><select id="bcOverwrite"><option value="skip">跳过已有</option><option value="overwrite">覆盖全部</option><option value="append">追加到末尾</option></select></label>
           <label class="field"><span>Trigger Word（可选）</span><input id="bcTrigger" placeholder="如：vds_ev" /></label>
         </div>
+        <div class="diff-preview-box" id="bcDiffPreview"></div>
       `,
+      onMount: (el) => {
+        const updateDiff = () => {
+          const lang = el.querySelector("#bcLang").value;
+          const mode = el.querySelector("#bcMode").value;
+          const ow = el.querySelector("#bcOverwrite").value;
+          const trig = el.querySelector("#bcTrigger").value.trim();
+          const box = el.querySelector("#bcDiffPreview");
+          if (!box) return;
+          box.innerHTML = `
+            <div class="diff-preview-title">实时变更预览（前 ${selItems.length} 项）</div>
+            ${selItems.map((it) => {
+              const d = previewCompileText(it, lang, mode, trig, ow);
+              return `
+                <div class="diff-row">
+                  <span class="diff-row-name">${escapeHtml(it.name.split("/").pop())}</span>
+                  <span class="diff-before">- ${escapeHtml(d.before)}</span>
+                  <span class="${d.skipped ? "diff-row-name" : "diff-after"}">+ ${escapeHtml(d.after)}</span>
+                </div>
+              `;
+            }).join("")}
+          `;
+        };
+        updateDiff();
+        ["#bcLang", "#bcMode", "#bcOverwrite", "#bcTrigger"].forEach((sel) => {
+          const node = el.querySelector(sel);
+          node?.addEventListener("input", updateDiff);
+          node?.addEventListener("change", updateDiff);
+        });
+      },
       onConfirm: async (el) => {
         try {
           const res = await apiPost("/automotive/batch/compile-caption", {
@@ -444,9 +547,33 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
   });
 
   host.querySelector("#batchPhraseBtn")?.addEventListener("click", () => {
+    const selItems = names().slice(0, 4).map((n) => state.items.find((x) => x.name === n)).filter(Boolean);
+    const computePreview = (rawText, op, a, b) => {
+      const segs = String(rawText || "").split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+      const targets = a.split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+      if (!targets.length) return rawText || "（空）";
+      if (op === "add_after") {
+        const next = [...segs];
+        targets.forEach((t) => { if (!next.some((x) => x.toLowerCase() === t.toLowerCase())) next.push(t); });
+        return next.join(", ");
+      }
+      if (op === "add_before") {
+        const adds = targets.filter((t) => !segs.some((x) => x.toLowerCase() === t.toLowerCase()));
+        return [...adds, ...segs].join(", ");
+      }
+      if (op === "delete") {
+        const low = new Set(targets.map((t) => t.toLowerCase()));
+        return segs.filter((s) => !low.has(s.toLowerCase())).join(", ") || "（空）";
+      }
+      // replace
+      const oldLow = a.trim().toLowerCase();
+      return segs.map((s) => (s.toLowerCase() === oldLow ? b.trim() : s)).filter(Boolean).join(", ") || "（空）";
+    };
+
     openModal({
       title: `批量修改 Caption 短语（${names().length} 项）`,
       confirmText: "执行",
+      wide: true,
       bodyHtml: `
         <label class="field"><span>操作类型</span>
           <select id="bpOp">
@@ -458,7 +585,37 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
         </label>
         <label class="field"><span>短语内容 / 旧短语（逗号分隔）</span><input id="bpA" placeholder="例如：studio lighting" /></label>
         <label class="field"><span>替换为新短语（仅替换模式）</span><input id="bpB" placeholder="留空表示删除" /></label>
+        <div class="diff-preview-box" id="bpDiffPreview"></div>
       `,
+      onMount: (el) => {
+        const updateDiff = () => {
+          const op = el.querySelector("#bpOp").value;
+          const a = el.querySelector("#bpA").value.trim();
+          const b = el.querySelector("#bpB").value.trim();
+          const box = el.querySelector("#bpDiffPreview");
+          if (!box) return;
+          box.innerHTML = `
+            <div class="diff-preview-title">实时变更预览（前 ${selItems.length} 项）</div>
+            ${selItems.map((it) => {
+              const before = String(it.caption_preview || "").trim();
+              const after = computePreview(before, op, a, b);
+              return `
+                <div class="diff-row">
+                  <span class="diff-row-name">${escapeHtml(it.name.split("/").pop())}</span>
+                  <span class="diff-before">- ${escapeHtml(before || "（空）")}</span>
+                  <span class="diff-after">+ ${escapeHtml(after)}</span>
+                </div>
+              `;
+            }).join("")}
+          `;
+        };
+        updateDiff();
+        ["#bpOp", "#bpA", "#bpB"].forEach((sel) => {
+          const node = el.querySelector(sel);
+          node?.addEventListener("input", updateDiff);
+          node?.addEventListener("change", updateDiff);
+        });
+      },
       onConfirm: async (el) => {
         const op = el.querySelector("#bpOp").value;
         const a = el.querySelector("#bpA").value.trim();

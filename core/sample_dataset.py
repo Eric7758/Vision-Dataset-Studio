@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
+
+from core.dataset_paths import TMP_DIR
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEMO_DIR = BASE_DIR / "samples" / "automotive_demo"
+DEMO_SESSION_DIR = TMP_DIR / "automotive_demo_session"
 
 DEMO_ANNOTATIONS: dict[str, dict] = {
     "01_ev_coupe_front34": {
@@ -106,15 +110,49 @@ DEMO_ANNOTATIONS: dict[str, dict] = {
             "notes": "near-duplicate exposure variant for dedup verification",
         },
     },
+    "studio_final_alpha": {
+        "status": "pending",
+        "rating": 5,
+        "automotive": {
+            "domain": "exterior",
+            "stage": "render",
+            "viewpoint": "front",
+            "body_type": "supercar",
+            "lighting": "studio_dark",
+            "style_tags": ["minimalist", "sporty"],
+            "cmf_features": ["metallic_paint", "lightbar"],
+            "notes": "deep cobalt blue metallic roadster front elevation (unpaired demo)",
+        },
+    },
+    "studio_final_beta": {
+        "status": "pending",
+        "rating": 4,
+        "automotive": {
+            "domain": "exterior",
+            "stage": "render",
+            "viewpoint": "rear_34",
+            "body_type": "offroad",
+            "lighting": "studio_soft",
+            "style_tags": ["rugged", "minimalist"],
+            "cmf_features": ["matte_finish"],
+            "notes": "warm sand matte boxy SUV with square spare cover (unpaired demo)",
+        },
+    },
 }
 
 
 def load_demo_workspace(workspace) -> dict:
-    """加载内置汽车设计示例数据集并注入初始结构化标注。"""
-    control1_dir = DEMO_DIR / "control1"
-    result_dir = DEMO_DIR / "result"
-    if not result_dir.is_dir():
-        raise FileNotFoundError(f"Demo dataset not found: {result_dir}")
+    """将内置汽车设计示例集复制到独立会话副本后加载，避免演示操作修改仓库源文件。"""
+    if not (DEMO_DIR / "result").is_dir():
+        raise FileNotFoundError(f"Demo dataset not found: {DEMO_DIR / 'result'}")
+
+    if DEMO_SESSION_DIR.exists():
+        shutil.rmtree(DEMO_SESSION_DIR, ignore_errors=True)
+    DEMO_SESSION_DIR.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(DEMO_DIR, DEMO_SESSION_DIR)
+
+    control1_dir = DEMO_SESSION_DIR / "control1"
+    result_dir = DEMO_SESSION_DIR / "result"
 
     summary = workspace.open_dirs(
         control1_dir=str(control1_dir) if control1_dir.is_dir() else "",

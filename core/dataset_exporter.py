@@ -120,10 +120,21 @@ def resample_lanczos() -> int:
         return Image.LANCZOS
 
 
-def resize_center_crop(image: Image.Image, target_size: tuple[int, int]) -> Image.Image:
+def resize_center_crop(
+    image: Image.Image,
+    target_size: tuple[int, int],
+    focal_crop: Optional[dict] = None,
+) -> Image.Image:
     image = ImageOps.exif_transpose(image)
     if image.mode not in {"RGB", "RGBA"}:
         image = image.convert("RGB")
+    if isinstance(focal_crop, dict) and focal_crop:
+        iw, ih = image.size
+        cx = max(0, min(iw - 1, int(round(float(focal_crop.get("x", 0.0)) * iw))))
+        cy = max(0, min(ih - 1, int(round(float(focal_crop.get("y", 0.0)) * ih))))
+        cw = max(1, min(iw - cx, int(round(float(focal_crop.get("w", 1.0)) * iw))))
+        ch = max(1, min(ih - cy, int(round(float(focal_crop.get("h", 1.0)) * ih))))
+        image = image.crop((cx, cy, cx + cw, cy + ch))
     target_width, target_height = target_size
     width, height = image.size
     scale = max(target_width / width, target_height / height)
@@ -134,10 +145,15 @@ def resize_center_crop(image: Image.Image, target_size: tuple[int, int]) -> Imag
     return resized.crop((left, top, left + target_width, top + target_height))
 
 
-def write_processed_image(source: Path, target: Path, target_size: tuple[int, int]):
+def write_processed_image(
+    source: Path,
+    target: Path,
+    target_size: tuple[int, int],
+    focal_crop: Optional[dict] = None,
+):
     target.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(source) as image:
-        processed = resize_center_crop(image, target_size)
+        processed = resize_center_crop(image, target_size, focal_crop=focal_crop)
         if processed.mode == "RGBA":
             processed.save(target, format="PNG", optimize=True)
         else:
@@ -343,6 +359,8 @@ def export_dataset(
             item_status = str(item.get("status") or "pending")
             item_rating = int(item.get("rating") or 0)
             item_auto = item.get("automotive") if isinstance(item.get("automotive"), dict) else {}
+            item_crop = item.get("focal_crop") if isinstance(item.get("focal_crop"), dict) else None
+            effective_process = bool(process_images or item_crop)
 
             target_size: Optional[tuple[int, int]] = None
             exported_roles: dict[str, str] = {}
@@ -355,6 +373,7 @@ def export_dataset(
                     "export_name": export_name_for_item,
                     "status": item_status,
                     "rating": item_rating,
+                    "focal_crop": item_crop,
                     "automotive": item_auto,
                     "text": caption_text,
                     "resolution": item.get("resolution"),
@@ -365,16 +384,23 @@ def export_dataset(
                 continue
 
             assert source is not None
-            if process_images:
+            if effective_process:
                 with Image.open(source) as image:
-                    target_size = target_size_for(image.size, target_pixels, multiple)
+                    if process_images:
+                        target_size = target_size_for(image.size, target_pixels, multiple)
+                    elif item_crop:
+                        iw, ih = image.size
+                        target_size = (
+                            max(1, int(round(float(item_crop.get("w", 1.0)) * iw))),
+                            max(1, int(round(float(item_crop.get("h", 1.0)) * ih))),
+                        )
 
             if export_style == "jsonl":
-                ext = ".png" if process_images else (source.suffix.lower() or ".png")
+                ext = ".png" if effective_process else (source.suffix.lower() or ".png")
                 parts = [p for p in export_name_for_item.replace("\\", "/").split("/") if p] or ["untitled"]
                 image_target = (export_root / "images").joinpath(*parts).with_suffix(ext)
-                if process_images and target_size:
-                    write_processed_image(source, image_target, target_size)
+                if effective_process and target_size:
+                    write_processed_image(source, image_target, target_size, focal_crop=item_crop)
                 else:
                     copy_original_image(source, image_target)
                 rel_img = str(image_target.relative_to(export_root)).replace("\\", "/")
@@ -385,10 +411,10 @@ def export_dataset(
                 for role, role_source in role_sources:
                     if stopped():
                         raise ExportCancelled("Export cancelled.")
-                    r_ext = ".png" if process_images else (role_source.suffix.lower() or ".png")
+                    r_ext = ".png" if effective_process else (role_source.suffix.lower() or ".png")
                     r_target = (export_root / "controls" / role).joinpath(*parts).with_suffix(r_ext)
-                    if process_images and target_size:
-                        write_processed_image(role_source, r_target, target_size)
+                    if effective_process and target_size:
+                        write_processed_image(role_source, r_target, target_size, focal_crop=item_crop)
                     else:
                         copy_original_image(role_source, r_target)
                     rel_role = str(r_target.relative_to(export_root)).replace("\\", "/")
@@ -401,15 +427,16 @@ def export_dataset(
                     "text": caption_text,
                     "status": item_status,
                     "rating": item_rating,
+                    "focal_crop": item_crop,
                     "automotive": item_auto,
                     "controls": controls_map,
                 }
                 jsonl_lines.append(json.dumps(jsonl_entry, ensure_ascii=False))
                 step(export_name_for_item, f"Indexed JSONL caption: {export_name_for_item}")
             else:
-                if process_images and target_size:
+                if effective_process and target_size:
                     image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=True, role="result")
-                    write_processed_image(source, image_target, target_size)
+                    write_processed_image(source, image_target, target_size, focal_crop=item_crop)
                 else:
                     image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=False, role="result")
                     copy_original_image(source, image_target)
@@ -433,11 +460,11 @@ def export_dataset(
                             export_prefix,
                             export_name_for_item,
                             role_source,
-                            process_images=process_images,
+                            process_images=effective_process,
                             role=role,
                         )
-                        if process_images and target_size:
-                            write_processed_image(role_source, role_target, target_size)
+                        if effective_process and target_size:
+                            write_processed_image(role_source, role_target, target_size, focal_crop=item_crop)
                         else:
                             copy_original_image(role_source, role_target)
                         exported_roles[role] = str(role_target.relative_to(export_root))
@@ -451,6 +478,7 @@ def export_dataset(
                     "caption_source": item.get("caption_source", ""),
                     "status": item_status,
                     "rating": item_rating,
+                    "focal_crop": item_crop,
                     "automotive": item_auto,
                     "files": exported_roles,
                     "caption": caption_rel,
