@@ -1,86 +1,149 @@
-"""FastAPI 端点集成测试。"""
+"""FastAPI /api/v1 端点集成测试（基于 uvicorn + 标准库 http.client，零 httpx2 依赖）。"""
 
 from __future__ import annotations
 
+import http.client
+import json
+import socket
+import threading
+import time
 import unittest
 
-from fastapi.testclient import TestClient
+import uvicorn
 
 from server.app import app
 
 
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
 class FastAPIRoutesTests(unittest.TestCase):
+    server: uvicorn.Server
+    port: int
+
     @classmethod
-    def setUpClass(cls):
-        cls.client = TestClient(app)
+    def setUpClass(cls) -> None:
+        cls.port = _free_port()
+        config = uvicorn.Config(app, host="127.0.0.1", port=cls.port, log_level="error", lifespan="off")
+        cls.server = uvicorn.Server(config)
+        cls._thread = threading.Thread(target=cls.server.run, daemon=True)
+        cls._thread.start()
+        deadline = time.time() + 5.0
+        while not cls.server.started and time.time() < deadline:
+            time.sleep(0.02)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        from server.dependencies import WORKSPACE
+
+        WORKSPACE.open_dirs(control1_dir="", control2_dir="", control3_dir="", result_dir="", control_count=1, load_state=False)
+        cls.server.should_exit = True
+        cls._thread.join(timeout=5.0)
+
+    def _get(self, path: str) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw)
+        finally:
+            conn.close()
+
+    def _post(self, path: str, body: dict) -> tuple[int, dict]:
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", path, body=json.dumps(body).encode("utf-8"), headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
 
     def test_health(self):
-        resp = self.client.get("/api/v1/health")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["edition"], "automotive")
 
     def test_ai_status(self):
-        resp = self.client.get("/api/v1/ai/status")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/ai/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_prompt_templates(self):
-        resp = self.client.get("/api/v1/prompt-templates")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/prompt-templates")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_ai_options(self):
-        resp = self.client.get("/api/v1/ai/options")
-        self.assertEqual(resp.status_code, 200)
-        data = resp.json()
+        status, data = self._get("/api/v1/ai/options")
+        self.assertEqual(status, 200)
         self.assertTrue(data["ok"])
         self.assertEqual(data["default_local_model"], "qwen3.5-4b")
 
     def test_workspace_summary(self):
-        resp = self.client.get("/api/v1/workspace")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/workspace")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_export_status(self):
-        resp = self.client.get("/api/v1/export/status")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/export/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_image_process_status(self):
-        resp = self.client.get("/api/v1/images/process/status")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/images/process/status")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_projects_list(self):
-        resp = self.client.get("/api/v1/projects")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
+        status, data = self._get("/api/v1/projects")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+
+    def test_automotive_taxonomy(self):
+        status, data = self._get("/api/v1/automotive/taxonomy")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertIn("viewpoint", data["taxonomy"])
+        self.assertIn("cmf_features", data["taxonomy"])
+
+    def test_automotive_demo_and_audit_and_dedup(self):
+        status, loaded = self._post("/api/v1/automotive/workspace/load-demo", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(loaded["workspace"]["counts"]["all"], 7)
+
+        status, audit_res = self._get("/api/v1/automotive/audit")
+        self.assertEqual(status, 200)
+        self.assertEqual(audit_res["audit"]["summary"]["total"], 7)
+        self.assertEqual(audit_res["audit"]["summary"]["missing_caption"], 2)
+
+        status, dup_res = self._get("/api/v1/automotive/duplicates?threshold=6")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(dup_res["clusters"]), 1)
 
     def test_openapi_docs_available(self):
-        resp = self.client.get("/openapi.json")
-        self.assertEqual(resp.status_code, 200)
-        schema = resp.json()
+        status, schema = self._get("/openapi.json")
+        self.assertEqual(status, 200)
         self.assertIn("paths", schema)
         self.assertIn("/api/v1/health", schema["paths"])
+        self.assertIn("/api/v1/automotive/taxonomy", schema["paths"])
 
     def test_unknown_returns_404(self):
-        resp = self.client.get("/api/v1/nonexistent-route")
-        self.assertEqual(resp.status_code, 404)
+        status, _ = self._get("/api/v1/nonexistent-route")
+        self.assertEqual(status, 404)
 
     def test_items_empty(self):
-        resp = self.client.get("/api/v1/items")
-        self.assertEqual(resp.status_code, 200)
-        self.assertTrue(resp.json()["ok"])
-
-    def test_ollama_models_endpoint_exists(self):
-        # Verify the route path pattern is registered (check via health)
-        resp = self.client.get("/api/v1/health")
-        self.assertEqual(resp.status_code, 200)
+        status, data = self._get("/api/v1/items")
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
 
     def test_workspace_browse_endpoint_exists(self):
-        # Verify route is available; actual browse needs a real directory
-        resp = self.client.get("/api/v1/workspace/browse")
-        self.assertIn(resp.status_code, [200, 400, 404, 422])
+        status, _ = self._get("/api/v1/workspace/browse")
+        self.assertIn(status, [200, 400, 404, 422])
 
 
 if __name__ == "__main__":

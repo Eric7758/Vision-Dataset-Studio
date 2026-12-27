@@ -197,6 +197,18 @@ def build_export_root(output_parent: Path, export_name: str) -> Path:
         index += 1
 
 
+def _inject_trigger(caption: str, trigger_word: str) -> str:
+    trigger = str(trigger_word or "").strip()
+    text = str(caption or "").strip()
+    if not trigger:
+        return text
+    if not text:
+        return trigger
+    if text.lower().startswith(trigger.lower()):
+        return text
+    return f"{trigger}, {text}"
+
+
 def export_dataset(
     *,
     items: list[dict],
@@ -209,11 +221,21 @@ def export_dataset(
     include_controls: bool = True,
     control_count: int = 1,
     preserve_subfolders: bool = False,
+    export_style: str = "paired",
+    trigger_word: str = "",
+    status_filter: str = "all",
     progress_callback=None,
     should_stop=None,
     include_bytes: bool = True,
 ) -> dict:
     output_format = "folder" if output_format == "folder" else "zip"
+    export_style = str(export_style or "paired").strip().lower()
+    if export_style not in {"paired", "jsonl", "manifest_only"}:
+        export_style = "paired"
+    status_filter = str(status_filter or "all").strip().lower()
+    if status_filter not in {"all", "approved", "approved_and_pending"}:
+        status_filter = "all"
+
     target_megapixels = max(1.0, min(4.0, float(target_megapixels or 4.0)))
     target_pixels = int(target_megapixels * 1_000_000)
     multiple = max(1, int(multiple or 16))
@@ -229,33 +251,49 @@ def export_dataset(
     export_root = build_export_root(output_parent, export_name)
     export_root.mkdir(parents=True, exist_ok=True)
 
-    control_roles = active_control_roles(control_count) if include_controls else ()
-    for role in (*control_roles, "result"):
-        role_folder(export_root, export_prefix, role).mkdir(parents=True, exist_ok=True)
+    control_roles = active_control_roles(control_count) if (include_controls and export_style != "manifest_only") else ()
+    if export_style == "paired":
+        for role in (*control_roles, "result"):
+            role_folder(export_root, export_prefix, role).mkdir(parents=True, exist_ok=True)
+    elif export_style == "jsonl":
+        (export_root / "images").mkdir(parents=True, exist_ok=True)
+        if control_roles:
+            (export_root / "controls").mkdir(parents=True, exist_ok=True)
 
     used_names: set[str] = set()
     exported = 0
     skipped: list[dict] = []
     manifest_items: list[dict] = []
+    jsonl_lines: list[str] = []
     done_steps = 0
     total_steps = 1
 
-    planned_items: list[tuple[dict, Path, tuple[str, Path]]] = []
+    def _status_allowed(item: dict) -> bool:
+        if status_filter == "all":
+            return True
+        st = str(item.get("status") or "pending").lower()
+        if status_filter == "approved":
+            return st == "approved"
+        return st in {"approved", "pending"}
+
+    planned_items: list[tuple[dict, Optional[Path], tuple[tuple[str, Path], ...]]] = []
     for item in items:
+        if not _status_allowed(item):
+            continue
         paths = item.get("paths", {})
         source_value = paths.get("result", "")
         source = Path(source_value) if source_value else None
-        if not source or not source.exists():
+        if export_style != "manifest_only" and (not source or not source.exists()):
             continue
         role_sources: list[tuple[str, Path]] = []
-        if include_controls:
+        if include_controls and export_style != "manifest_only":
             for role in control_roles:
                 value = paths.get(role, "")
                 role_source = Path(value) if value else None
                 if role_source and role_source.exists():
                     role_sources.append((role, role_source))
         planned_items.append((item, source, tuple(role_sources)))
-        total_steps += 2 + len(role_sources)
+        total_steps += 1 if export_style == "manifest_only" else (2 + len(role_sources))
     if output_format == "zip":
         total_steps *= 2
 
@@ -283,59 +321,127 @@ def export_dataset(
     report(message="Export started.")
 
     try:
+        planned_ids = {id(p[0]) for p in planned_items}
         for item in items:
             if stopped():
                 raise ExportCancelled("Export cancelled.")
-            if not any(planned_item is item for planned_item, _, _ in planned_items):
-                skipped.append({"name": item.get("name", ""), "reason": "no result image"})
-                continue
+            if id(item) not in planned_ids:
+                reason = "filtered by status" if not _status_allowed(item) else "no result image"
+                skipped.append({"name": item.get("name", ""), "reason": reason})
 
         for item, source, role_sources in planned_items:
             if stopped():
                 raise ExportCancelled("Export cancelled.")
 
+            raw_stem = str(item.get("name") or (source.stem if source else "untitled"))
             export_name_for_item = unique_export_name(
-                str(item.get("name") or source.stem),
+                raw_stem,
                 used_names,
                 preserve_subfolders=preserve_subfolders,
             )
+            caption_text = _inject_trigger(str(item.get("text") or ""), trigger_word)
+            item_status = str(item.get("status") or "pending")
+            item_rating = int(item.get("rating") or 0)
+            item_auto = item.get("automotive") if isinstance(item.get("automotive"), dict) else {}
+
             target_size: Optional[tuple[int, int]] = None
+            exported_roles: dict[str, str] = {}
+            caption_rel = ""
+
+            if export_style == "manifest_only":
+                exported += 1
+                entry = {
+                    "name": item.get("name", ""),
+                    "export_name": export_name_for_item,
+                    "status": item_status,
+                    "rating": item_rating,
+                    "automotive": item_auto,
+                    "text": caption_text,
+                    "resolution": item.get("resolution"),
+                }
+                manifest_items.append(entry)
+                jsonl_lines.append(json.dumps(entry, ensure_ascii=False))
+                step(export_name_for_item, f"Indexed manifest item: {export_name_for_item}")
+                continue
+
+            assert source is not None
             if process_images:
                 with Image.open(source) as image:
                     target_size = target_size_for(image.size, target_pixels, multiple)
-                image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=True, role="result")
-                write_processed_image(source, image_target, target_size)
-            else:
-                image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=False, role="result")
-                copy_original_image(source, image_target)
-            step(str(image_target), f"Exported result image: {export_name_for_item}")
 
-            text_target = role_folder(export_root, export_prefix, "result").joinpath(
-                *[part for part in export_name_for_item.split("/") if part]
-            ).with_suffix(".txt")
-            text_target.parent.mkdir(parents=True, exist_ok=True)
-            text_target.write_text(str(item.get("text") or "").strip(), encoding="utf-8")
-            step(str(text_target), f"Exported caption: {export_name_for_item}")
+            if export_style == "jsonl":
+                ext = ".png" if process_images else (source.suffix.lower() or ".png")
+                parts = [p for p in export_name_for_item.replace("\\", "/").split("/") if p] or ["untitled"]
+                image_target = (export_root / "images").joinpath(*parts).with_suffix(ext)
+                if process_images and target_size:
+                    write_processed_image(source, image_target, target_size)
+                else:
+                    copy_original_image(source, image_target)
+                rel_img = str(image_target.relative_to(export_root)).replace("\\", "/")
+                exported_roles["result"] = rel_img
+                step(str(image_target), f"Exported image: {export_name_for_item}")
 
-            exported_roles = {"result": str(image_target.relative_to(export_root))}
-            if include_controls:
+                controls_map: dict[str, str] = {}
                 for role, role_source in role_sources:
                     if stopped():
                         raise ExportCancelled("Export cancelled.")
-                    role_target = image_target_path(
-                        export_root,
-                        export_prefix,
-                        export_name_for_item,
-                        role_source,
-                        process_images=process_images,
-                        role=role,
-                    )
+                    r_ext = ".png" if process_images else (role_source.suffix.lower() or ".png")
+                    r_target = (export_root / "controls" / role).joinpath(*parts).with_suffix(r_ext)
                     if process_images and target_size:
-                        write_processed_image(role_source, role_target, target_size)
+                        write_processed_image(role_source, r_target, target_size)
                     else:
-                        copy_original_image(role_source, role_target)
-                    exported_roles[role] = str(role_target.relative_to(export_root))
-                    step(str(role_target), f"Exported {role}: {export_name_for_item}")
+                        copy_original_image(role_source, r_target)
+                    rel_role = str(r_target.relative_to(export_root)).replace("\\", "/")
+                    exported_roles[role] = rel_role
+                    controls_map[role] = rel_role
+                    step(str(r_target), f"Exported {role}: {export_name_for_item}")
+
+                jsonl_entry = {
+                    "file_name": rel_img,
+                    "text": caption_text,
+                    "status": item_status,
+                    "rating": item_rating,
+                    "automotive": item_auto,
+                    "controls": controls_map,
+                }
+                jsonl_lines.append(json.dumps(jsonl_entry, ensure_ascii=False))
+                step(export_name_for_item, f"Indexed JSONL caption: {export_name_for_item}")
+            else:
+                if process_images and target_size:
+                    image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=True, role="result")
+                    write_processed_image(source, image_target, target_size)
+                else:
+                    image_target = image_target_path(export_root, export_prefix, export_name_for_item, source, process_images=False, role="result")
+                    copy_original_image(source, image_target)
+                step(str(image_target), f"Exported result image: {export_name_for_item}")
+
+                text_target = role_folder(export_root, export_prefix, "result").joinpath(
+                    *[part for part in export_name_for_item.split("/") if part]
+                ).with_suffix(".txt")
+                text_target.parent.mkdir(parents=True, exist_ok=True)
+                text_target.write_text(caption_text, encoding="utf-8")
+                caption_rel = str(text_target.relative_to(export_root))
+                step(str(text_target), f"Exported caption: {export_name_for_item}")
+
+                exported_roles = {"result": str(image_target.relative_to(export_root))}
+                if include_controls:
+                    for role, role_source in role_sources:
+                        if stopped():
+                            raise ExportCancelled("Export cancelled.")
+                        role_target = image_target_path(
+                            export_root,
+                            export_prefix,
+                            export_name_for_item,
+                            role_source,
+                            process_images=process_images,
+                            role=role,
+                        )
+                        if process_images and target_size:
+                            write_processed_image(role_source, role_target, target_size)
+                        else:
+                            copy_original_image(role_source, role_target)
+                        exported_roles[role] = str(role_target.relative_to(export_root))
+                        step(str(role_target), f"Exported {role}: {export_name_for_item}")
 
             exported += 1
             manifest_items.append(
@@ -343,11 +449,19 @@ def export_dataset(
                     "name": item.get("name", ""),
                     "export_name": export_name_for_item,
                     "caption_source": item.get("caption_source", ""),
+                    "status": item_status,
+                    "rating": item_rating,
+                    "automotive": item_auto,
                     "files": exported_roles,
-                    "caption": str(text_target.relative_to(export_root)),
+                    "caption": caption_rel,
                     "target_size": list(target_size) if target_size else None,
                 }
             )
+
+        if export_style == "jsonl":
+            (export_root / "metadata.jsonl").write_text("\n".join(jsonl_lines) + ("\n" if jsonl_lines else ""), encoding="utf-8")
+        elif export_style == "manifest_only":
+            (export_root / "annotations.jsonl").write_text("\n".join(jsonl_lines) + ("\n" if jsonl_lines else ""), encoding="utf-8")
 
         manifest = {
             "created_at": datetime.now().isoformat(timespec="seconds"),
@@ -357,6 +471,9 @@ def export_dataset(
             "skipped": skipped,
             "options": {
                 "format": output_format,
+                "export_style": export_style,
+                "trigger_word": trigger_word,
+                "status_filter": status_filter,
                 "process_images": process_images,
                 "target_megapixels": target_megapixels,
                 "multiple": multiple,
@@ -372,6 +489,7 @@ def export_dataset(
         if output_format == "folder":
             return {
                 "format": "folder",
+                "export_style": export_style,
                 "path": str(export_root),
                 "exported": exported,
                 "skipped": skipped,
@@ -390,6 +508,7 @@ def export_dataset(
                 step(str(file), f"Added to ZIP: {file.name}")
         return {
             "format": "zip",
+            "export_style": export_style,
             "path": str(zip_path),
             "filename": zip_path.name,
             **({"bytes": zip_path.read_bytes()} if include_bytes else {}),

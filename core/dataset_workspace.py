@@ -90,7 +90,7 @@ class DatasetWorkspace:
     # __getattr__/__setattr__ 透明代理，使现有 self.xxx 代码零改动。
     _STATE_ATTRS = frozenset({
         "dirs", "files", "txt_files", "txt_content", "caption_overrides",
-        "caption_deleted", "excluded_names", "file_names", "_image_sizes",
+        "caption_deleted", "excluded_names", "annotations", "file_names", "_image_sizes",
         "_resolution_mismatch", "_resolution_index_ready", "_global_segments_cache",
         "_global_segments_dirty", "_workspace_folders", "control_count",
         "ignore_tokens", "workspace_key",
@@ -184,6 +184,7 @@ class DatasetWorkspace:
             self.caption_overrides = {}
             self.caption_deleted = set()
             self.excluded_names = set()
+            self.annotations = {}
             result_path = self.dirs["result"]
             if result_path and result_path.is_dir():
                 for file in result_path.rglob("*.txt"):
@@ -624,6 +625,97 @@ class DatasetWorkspace:
     def trash_item_files(self, name: str) -> dict:
         with self._lock:
             return self._batch.trash_item_files(name)
+
+    def _get_annotation(self, name: str) -> dict:
+        return self._scanner._get_annotation(name)
+
+    def get_annotation(self, name: str) -> dict:
+        with self._lock:
+            return self._items.get_annotation(name)
+
+    def save_annotation(
+        self,
+        name: str,
+        *,
+        status: Optional[str] = None,
+        rating: Optional[int] = None,
+        automotive: Optional[dict] = None,
+        merge: bool = True,
+        merge_lists: bool = False,
+        persist: bool = True,
+    ) -> dict:
+        with self._lock:
+            return self._items.save_annotation(
+                name,
+                status=status,
+                rating=rating,
+                automotive=automotive,
+                merge=merge,
+                merge_lists=merge_lists,
+                persist=persist,
+            )
+
+    def compile_item_caption(
+        self,
+        name: str,
+        *,
+        lang: str = "en",
+        trigger_word: str = "",
+        mode: str = "natural",
+        save: bool = True,
+    ) -> dict:
+        with self._lock:
+            return self._items.compile_item_caption(
+                name,
+                lang=lang,
+                trigger_word=trigger_word,
+                mode=mode,
+                save=save,
+            )
+
+    def batch_update_annotations(
+        self,
+        names: list[str],
+        *,
+        status: Optional[str] = None,
+        rating: Optional[int] = None,
+        automotive: Optional[dict] = None,
+        merge_lists: bool = True,
+    ) -> dict:
+        with self._lock:
+            return self._batch.batch_update_annotations(
+                names,
+                status=status,
+                rating=rating,
+                automotive=automotive,
+                merge_lists=merge_lists,
+            )
+
+    def batch_compile_captions(
+        self,
+        names: list[str],
+        *,
+        lang: str = "en",
+        trigger_word: str = "",
+        mode: str = "natural",
+        overwrite_mode: str = "skip",
+    ) -> dict:
+        with self._lock:
+            return self._batch.batch_compile_captions(
+                names,
+                lang=lang,
+                trigger_word=trigger_word,
+                mode=mode,
+                overwrite_mode=overwrite_mode,
+            )
+
+    def batch_infer_annotations(self, names: list[str], *, overwrite: bool = False) -> dict:
+        with self._lock:
+            return self._batch.batch_infer_annotations(names, overwrite=overwrite)
+
+    def restore_excluded(self, names: Optional[list[str]] = None) -> dict:
+        with self._lock:
+            return self._batch.restore_excluded(names)
 
     # ------------------------------------------------------------------
     # 无状态依赖方法（保留在门面）

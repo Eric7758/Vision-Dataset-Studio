@@ -94,6 +94,77 @@ class ItemRepository(_StateProxy):
         self._state.mark_global_segments_dirty()
         return self._workspace._serialize_item(name)
 
+    def get_annotation(self, name: str) -> dict:
+        if name not in self.file_names:
+            raise KeyError(name)
+        return self._workspace._get_annotation(name)
+
+    def save_annotation(
+        self,
+        name: str,
+        *,
+        status: Optional[str] = None,
+        rating: Optional[int] = None,
+        automotive: Optional[dict] = None,
+        merge: bool = True,
+        merge_lists: bool = False,
+        persist: bool = True,
+    ) -> dict:
+        from core.automotive_taxonomy import normalize_item_annotation
+
+        if name not in self.file_names:
+            raise KeyError(name)
+
+        existing = self.annotations.get(name)
+        patch: dict = {}
+        if status is not None:
+            patch["status"] = status
+        if rating is not None:
+            patch["rating"] = rating
+        if automotive is not None:
+            patch["automotive"] = automotive
+        updated = normalize_item_annotation(
+            patch,
+            existing=existing,
+            merge=merge,
+            merge_lists=merge_lists,
+        )
+        self.annotations[name] = updated
+        if persist:
+            self._workspace._save_workspace_state()
+        return self._workspace._serialize_item(name)
+
+    def compile_item_caption(
+        self,
+        name: str,
+        *,
+        lang: str = "en",
+        trigger_word: str = "",
+        mode: str = "natural",
+        save: bool = True,
+    ) -> dict:
+        from core.automotive_taxonomy import compile_automotive_caption
+
+        if name not in self.file_names:
+            raise KeyError(name)
+        ann = self._workspace._get_annotation(name)
+        has_controls = any(
+            name in self.files.get(role, {})
+            for role in ("control1", "control2", "control3")[: max(0, int(self.control_count or 0))]
+        )
+        caption = compile_automotive_caption(
+            ann,
+            lang=lang,
+            trigger_word=trigger_word,
+            mode=mode,
+            has_controls=has_controls,
+        )
+        if save and caption:
+            item = self.save_text(name, caption)
+        else:
+            item = self._workspace._serialize_item(name)
+        return {"caption": caption, "item": item}
+
     # ------------------------------------------------------------------
     # 重命名
     # ------------------------------------------------------------------
@@ -170,6 +241,9 @@ class ItemRepository(_StateProxy):
             self.caption_deleted.add(target_name)
         if source_name in self.caption_overrides and txt_content.strip():
             self.caption_overrides[target_name] = txt_content
+        if source_name in self.annotations:
+            import copy
+            self.annotations[target_name] = copy.deepcopy(self.annotations[source_name])
         self.excluded_names.discard(target_name)
 
     def _clone_image_files(self, source_name: str, target_basename: str) -> list[tuple[Path, Path]]:
@@ -266,6 +340,8 @@ class ItemRepository(_StateProxy):
             self.txt_content[new_name] = self.txt_content.pop(name)
         if name in self.caption_overrides:
             self.caption_overrides[new_name] = self.caption_overrides.pop(name)
+        if name in self.annotations:
+            self.annotations[new_name] = self.annotations.pop(name)
         if name in self.caption_deleted:
             self.caption_deleted.discard(name)
             self.caption_deleted.add(new_name)
@@ -460,6 +536,10 @@ class ItemRepository(_StateProxy):
         self.caption_overrides = {
             rename_map.get(name, name): content
             for name, content in self.caption_overrides.items()
+        }
+        self.annotations = {
+            rename_map.get(name, name): val
+            for name, val in self.annotations.items()
         }
         self.caption_deleted = {rename_map.get(name, name) for name in self.caption_deleted}
         self.excluded_names = {rename_map.get(name, name) for name in self.excluded_names}

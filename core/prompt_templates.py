@@ -7,21 +7,50 @@ from threading import RLock
 
 DEFAULT_TEMPLATES = [
     {
-        "id": "cn-min-change",
-        "name": "中文·极简变化",
-        "content": "仅描述控制图1到结果图的变化，极简描述，中文描述。",
+        "id": "auto-exterior-en",
+        "name": "汽车外观·单图精标 (EN)",
+        "content": (
+            "Write one concise English caption for this automotive exterior design image for model training. "
+            "Specify body type, exact camera viewpoint, surfacing language, paint finish/CMF, headlamp/taillight signature, "
+            "wheel design, and studio lighting. Avoid buzzwords. Keep it 25-55 words."
+        ),
         "updated_at": "",
     },
     {
-        "id": "cn-multi-change",
-        "name": "中文·多图差异",
-        "content": "结合所有控制图与结果图，仅描述控制图到结果图的主要变化，忽略未变化内容，极简描述，中文输出。",
+        "id": "auto-sketch-to-render-cn",
+        "name": "汽车设计·草图转效果图变化 (CN)",
+        "content": (
+            "结合控制图草图与结果图，简洁描述线稿如何转化为最终影棚级效果图。"
+            "保留车身比例与视角，突出型面光影、漆面材质、灯组细节与轮毂变化，中文输出。"
+        ),
         "updated_at": "",
     },
     {
-        "id": "en-vision-short",
-        "name": "English·Vision Short",
-        "content": "Write one short English caption for the difference from the control images to the result image. Focus only on visible changes.",
+        "id": "auto-facelift-diff-cn",
+        "name": "汽车改型·多图差异标注 (CN)",
+        "content": (
+            "对比所有控制图与结果图，仅描述前脸、灯组、腰线、尾灯、轮毂或漆面配色的可见差异，"
+            "忽略未变化区域，极简精准，中文输出。"
+        ),
+        "updated_at": "",
+    },
+    {
+        "id": "auto-interior-cmf-en",
+        "name": "汽车内饰·座舱CMF描述 (EN)",
+        "content": (
+            "Describe this automotive interior cockpit in one clean English sentence. "
+            "Focus on seating and dashboard layout, CMF materials (leather, brushed aluminum, Alcantara, wood), "
+            "screen integration, ambient lighting, and overall color palette."
+        ),
+        "updated_at": "",
+    },
+    {
+        "id": "auto-structured-json",
+        "name": "汽车设计·结构化属性提取 (JSON)",
+        "content": (
+            "Return ONLY valid JSON with keys: domain, stage, viewpoint, body_type, lighting, "
+            "style_tags (array), cmf_features (array), notes, and caption (20-50 words English). No markdown fences."
+        ),
         "updated_at": "",
     },
 ]

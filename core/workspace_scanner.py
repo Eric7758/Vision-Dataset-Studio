@@ -244,12 +244,71 @@ class WorkspaceScanner(_StateProxy):
         else:
             self._resolution_mismatch.discard(name)
 
+    def _get_annotation(self, name: str) -> dict:
+        from core.automotive_taxonomy import default_item_annotation, normalize_item_annotation
+
+        raw = self.annotations.get(name)
+        if isinstance(raw, dict):
+            return normalize_item_annotation(raw, merge=False)
+        return default_item_annotation()
+
+    def _approx_word_count(self, text: str) -> int:
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return 0
+        cjk = sum(1 for ch in cleaned if "\u4e00" <= ch <= "\u9fff")
+        ascii_words = len([tok for tok in cleaned.split() if any(c.isalnum() for c in tok)])
+        if cjk > ascii_words:
+            return max(1, round(cjk / 2) + ascii_words)
+        return max(ascii_words, 1)
+
+    def _item_folder(self, name: str) -> str:
+        parent = Path(str(name).replace("\\", "/")).parent.as_posix()
+        return "" if parent in {"", "."} else parent
+
+    def _build_facets(self) -> dict:
+        from collections import Counter
+
+        from core.automotive_taxonomy import SINGLE_FIELDS
+
+        status_c: Counter = Counter()
+        folder_c: Counter = Counter()
+        auto_c: dict[str, Counter] = {f: Counter() for f in SINGLE_FIELDS}
+        for name in self.file_names:
+            ann = self._get_annotation(name)
+            status_c[ann["status"]] += 1
+            folder = self._item_folder(name)
+            if folder:
+                folder_c[folder] += 1
+            auto = ann["automotive"]
+            for f in SINGLE_FIELDS:
+                val = auto.get(f, "")
+                if val:
+                    auto_c[f][val] += 1
+        return {
+            "status": {
+                "approved": status_c["approved"],
+                "pending": status_c["pending"],
+                "rejected": status_c["rejected"],
+            },
+            **{f: dict(auto_c[f]) for f in SINGLE_FIELDS},
+            "folder": dict(sorted(folder_c.items(), key=lambda kv: _natural_key(kv[0]))),
+        }
+
     # ------------------------------------------------------------------
     # 工作区摘要 / 列表
     # ------------------------------------------------------------------
     def get_workspace_summary(self) -> dict:
         self._refresh_workspace_folders()
         visible_names = set(self.file_names)
+        status_counts = {"approved": 0, "pending": 0, "rejected": 0}
+        annotated_count = 0
+        for name in self.file_names:
+            ann = self._get_annotation(name)
+            status_counts[ann["status"]] = status_counts.get(ann["status"], 0) + 1
+            auto = ann["automotive"]
+            if any(auto.get(k) for k in ("domain", "stage", "viewpoint", "body_type", "lighting", "style_tags", "cmf_features")):
+                annotated_count += 1
         return {
             "workspace_key": self.workspace_key or self._workspace._compute_workspace_key(),
             "dirs": {key: str(value) if value else "" for key, value in self.dirs.items()},
@@ -267,6 +326,10 @@ class WorkspaceScanner(_StateProxy):
                 "resolution_mismatch": len(self._resolution_mismatch) if self._resolution_index_ready else 0,
                 "edited": sum(1 for name in self.file_names if name in self.caption_overrides),
                 "excluded": len(self.excluded_names),
+                "approved": status_counts["approved"],
+                "pending": status_counts["pending"],
+                "rejected": status_counts["rejected"],
+                "annotated": annotated_count,
             },
             "folders": sorted(self._workspace_folders, key=_natural_key),
         }
@@ -280,6 +343,16 @@ class WorkspaceScanner(_StateProxy):
         match_mode: str = "contains",
         detail: bool = False,
         include_global_segments: bool = True,
+        status: str = "",
+        domain: str = "",
+        stage: str = "",
+        viewpoint: str = "",
+        body_type: str = "",
+        lighting: str = "",
+        feature: str = "",
+        folder: str = "",
+        min_rating: int = 0,
+        sort_by: str = "name",
     ) -> dict:
         names = list(self.file_names)
         control1_files = self.files["control1"]
@@ -300,6 +373,55 @@ class WorkspaceScanner(_StateProxy):
         elif filter_mode == "res_mismatch":
             self._ensure_resolution_index()
             names = [name for name in names if name in self._resolution_mismatch]
+        elif filter_mode in {"approved", "pending", "rejected"}:
+            names = [name for name in names if self._get_annotation(name)["status"] == filter_mode]
+        elif filter_mode == "unannotated":
+            names = [
+                name for name in names
+                if not any(
+                    self._get_annotation(name)["automotive"].get(k)
+                    for k in ("domain", "stage", "viewpoint", "body_type", "lighting", "style_tags", "cmf_features")
+                )
+            ]
+
+        status_f = str(status or "").strip().lower()
+        if status_f in {"approved", "pending", "rejected"}:
+            names = [name for name in names if self._get_annotation(name)["status"] == status_f]
+
+        for field, raw_val in (
+            ("domain", domain),
+            ("stage", stage),
+            ("viewpoint", viewpoint),
+            ("body_type", body_type),
+            ("lighting", lighting),
+        ):
+            val = str(raw_val or "").strip().lower()
+            if not val:
+                continue
+            if val == "__unset__":
+                names = [name for name in names if not self._get_annotation(name)["automotive"].get(field)]
+            else:
+                names = [name for name in names if self._get_annotation(name)["automotive"].get(field) == val]
+
+        feature_f = str(feature or "").strip().lower()
+        if feature_f:
+            names = [
+                name for name in names
+                if feature_f in self._get_annotation(name)["automotive"].get("cmf_features", [])
+                or feature_f in self._get_annotation(name)["automotive"].get("style_tags", [])
+            ]
+
+        folder_f = str(folder or "").strip().replace("\\", "/").strip("/")
+        if folder_f:
+            prefix = f"{folder_f}/"
+            names = [name for name in names if name == folder_f or name.startswith(prefix)]
+
+        try:
+            min_r = max(0, min(5, int(min_rating or 0)))
+        except (TypeError, ValueError):
+            min_r = 0
+        if min_r > 0:
+            names = [name for name in names if self._get_annotation(name)["rating"] >= min_r]
 
         tag_query = (tag_query or "").strip().lower()
         search_mode = (search_mode or "all").strip().lower()
@@ -338,6 +460,17 @@ class WorkspaceScanner(_StateProxy):
                 )
             ]
 
+        sort_key = str(sort_by or "name").strip().lower()
+        if sort_key == "rating":
+            names.sort(key=lambda n: (-self._get_annotation(n)["rating"], _natural_key(n)))
+        elif sort_key == "status":
+            order = {"pending": 0, "approved": 1, "rejected": 2}
+            names.sort(key=lambda n: (order.get(self._get_annotation(n)["status"], 9), _natural_key(n)))
+        elif sort_key == "words":
+            names.sort(key=lambda n: (-self._approx_word_count(self.txt_content.get(n, "")), _natural_key(n)))
+        elif sort_key == "missing":
+            names.sort(key=lambda n: (1 if self._has_caption(n) else 0, _natural_key(n)))
+
         items = [
             self._workspace._serialize_item(name) if detail else self._serialize_item_summary(name, search_query=tag_query, search_mode=search_mode, match_mode=match_mode)
             for name in names
@@ -346,6 +479,7 @@ class WorkspaceScanner(_StateProxy):
         return {
             "items": items,
             "stats": self._build_stats(filtered_count=len(items)),
+            "facets": self._build_facets(),
             "global_segments": global_segments,
             "global_tags": global_segments,
         }
@@ -381,6 +515,9 @@ class WorkspaceScanner(_StateProxy):
         control2_path = self.files["control2"].get(name)
         control3_path = self.files["control3"].get(name)
         result_path = self.files["result"].get(name)
+        text = self.txt_content.get(name, "")
+        ann = self._get_annotation(name)
+        res_size = self._get_image_size("result", name) if result_path else self._get_image_size("control1", name)
         item = {
             "name": name,
             "exists": {
@@ -393,6 +530,12 @@ class WorkspaceScanner(_StateProxy):
             "flags": {
                 "resolution_mismatch": name in self._resolution_mismatch,
             },
+            "status": ann["status"],
+            "rating": ann["rating"],
+            "automotive": ann["automotive"],
+            "caption_preview": text.strip()[:120],
+            "caption_words": self._approx_word_count(text),
+            "resolution": list(res_size) if res_size else None,
         }
         matches = self._item_search_matches(name, search_query, search_mode=search_mode, match_mode=match_mode)
         if matches:
@@ -404,6 +547,10 @@ class WorkspaceScanner(_StateProxy):
         control2_files = self.files["control2"]
         control3_files = self.files["control3"]
         result_files = self.files["result"]
+        status_counts = {"approved": 0, "pending": 0, "rejected": 0}
+        for name in self.file_names:
+            st = self._get_annotation(name)["status"]
+            status_counts[st] = status_counts.get(st, 0) + 1
         return {
             "all": len(self.file_names),
             "filtered": filtered_count,
@@ -412,9 +559,13 @@ class WorkspaceScanner(_StateProxy):
             "no_control3": sum(1 for name in self.file_names if name not in control3_files) if self.control_count >= 3 else 0,
             "no_result": sum(1 for name in self.file_names if name not in result_files),
             "no_txt": sum(1 for name in self.file_names if not self._has_caption(name)),
+            "missing_caption": sum(1 for name in self.file_names if not self._has_caption(name)),
             "resolution_mismatch": len(self._resolution_mismatch) if self._resolution_index_ready else 0,
             "edited": sum(1 for name in self.file_names if name in self.caption_overrides),
             "excluded": len(self.excluded_names),
+            "approved": status_counts["approved"],
+            "pending": status_counts["pending"],
+            "rejected": status_counts["rejected"],
         }
 
     def _serialize_item(self, name: str) -> dict:
@@ -442,6 +593,7 @@ class WorkspaceScanner(_StateProxy):
             self._resolution_mismatch.add(name)
         else:
             self._resolution_mismatch.discard(name)
+        ann = self._get_annotation(name)
         return {
             "name": name,
             "paths": {
@@ -462,6 +614,10 @@ class WorkspaceScanner(_StateProxy):
             "tags": segments,
             "segments": segments,
             "text": text,
+            "caption_words": self._approx_word_count(text),
+            "status": ann["status"],
+            "rating": ann["rating"],
+            "automotive": ann["automotive"],
             "resolution": resolution,
             "flags": {
                 "resolution_mismatch": item_resolution_mismatch,

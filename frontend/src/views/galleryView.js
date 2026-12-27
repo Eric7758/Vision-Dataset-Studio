@@ -1,0 +1,484 @@
+import { apiPost, imageUrl } from "../api/client.js";
+import {
+  escapeHtml,
+  formatLabel,
+  formatRes,
+  hasWorkspaceItems,
+  savePref,
+  state,
+} from "../state/store.js";
+import { icons } from "../components/icons.js";
+import { openConfirmModal, openModal, openPromptModal } from "../components/modal.js";
+import { toast } from "../components/toast.js";
+
+function renderEmptyStudio(host, actions) {
+  host.innerHTML = `
+    <div class="empty-studio">
+      <div class="empty-card">
+        <div class="empty-mark"><img src="/assets/favicon.png" alt="VDS"></div>
+        <h1>汽车设计数据集工作台</h1>
+        <p>在中性色准影棚环境下完成草图 / 效果图对比评审、结构化汽车属性标注、分布均衡审计与 dHash 去重导出。</p>
+        <div class="empty-actions">
+          <button class="btn btn-primary btn-lg" type="button" id="emptyLoadDemoBtn">${icons.spark(14)}<span>体验汽车设计示例集</span></button>
+          <button class="btn btn-lg" type="button" id="emptyOpenDirBtn">${icons.folder(14)}<span>打开本地目录</span></button>
+        </div>
+        <div class="empty-meta">
+          <span>非破坏性工作副本</span>
+          <span>·</span>
+          <span>双语结构化属性</span>
+          <span>·</span>
+          <span>卷帘草图对比</span>
+        </div>
+      </div>
+    </div>
+  `;
+  host.querySelector("#emptyLoadDemoBtn")?.addEventListener("click", () => actions.loadDemo());
+  host.querySelector("#emptyOpenDirBtn")?.addEventListener("click", () => actions.openWorkspaceDrawer("dirs"));
+}
+
+function activeFilterPills() {
+  const pills = [];
+  const f = state.filters;
+  if (f.filter && f.filter !== "all") {
+    const map = {
+      approved: "已通过", pending: "待审", rejected: "已剔除",
+      no_txt: "缺标注", unannotated: "未结构化", res_mismatch: "分辨率异常",
+      no_control1: "缺控制图1", no_control2: "缺控制图2", no_control3: "缺控制图3", no_result: "缺结果图",
+    };
+    pills.push({ key: "filter", label: map[f.filter] || f.filter });
+  }
+  for (const field of ["domain", "stage", "viewpoint", "body_type", "lighting"]) {
+    if (f[field]) pills.push({ key: field, label: f[field] === "__unset__" ? `${state.taxonomy?.[field]?.label_zh || field}: 未分类` : formatLabel(field, f[field]) });
+  }
+  if (f.folder) pills.push({ key: "folder", label: `目录: ${f.folder}` });
+  if (f.tag) pills.push({ key: "tag", label: `搜索: ${f.tag}` });
+  return pills;
+}
+
+function renderFacetGroup(title, field, options, counts, activeValue) {
+  const entries = options
+    .map((o) => ({ id: o.id, label: o.zh, count: counts[o.id] || 0 }))
+    .filter((e) => e.count > 0 || e.id === activeValue);
+  if (!entries.length) return "";
+  return `
+    <div class="facet-group">
+      <div class="facet-group-title">${escapeHtml(title)}</div>
+      ${entries.map((e) => `
+        <button class="facet-row ${activeValue === e.id ? "active" : ""}" type="button" data-facet="${field}" data-val="${escapeHtml(e.id)}">
+          <span class="facet-row-left">${escapeHtml(e.label)}</span>
+          <span class="facet-count">${e.count}</span>
+        </button>
+      `).join("")}
+    </div>
+  `;
+}
+
+export function renderGalleryView(host, actions) {
+  if (!hasWorkspaceItems()) {
+    renderEmptyStudio(host, actions);
+    return;
+  }
+
+  // Capture search input focus if re-rendering
+  const prevSearch = host.querySelector("#gallerySearchInput");
+  const keepFocus = prevSearch && document.activeElement === prevSearch;
+  const caretPos = keepFocus ? prevSearch.selectionStart : null;
+
+  const st = state.stats || {};
+  const facets = state.facets || {};
+  const tax = state.taxonomy || {};
+  const pills = activeFilterPills();
+  const selCount = state.selection.size;
+
+  host.innerHTML = `
+    <div class="gallery-layout">
+      <aside class="facet-rail ${state.facetCollapsed ? "collapsed" : ""}" aria-label="分面筛选">
+        <div class="facet-group">
+          <div class="facet-group-title">评审与完备度</div>
+          ${[
+            ["all", "全部条目", st.all || 0, ""],
+            ["approved", "已通过", st.approved || 0, "approved"],
+            ["pending", "待审", st.pending || 0, "pending"],
+            ["rejected", "已剔除", st.rejected || 0, "rejected"],
+            ["no_txt", "缺失标注", st.no_txt || 0, ""],
+            ["res_mismatch", "分辨率异常", st.resolution_mismatch || 0, ""],
+            ["no_control1", "缺控制图 1", st.no_control1 || 0, ""],
+          ].map(([id, label, cnt, dot]) => `
+            <button class="facet-row ${state.filters.filter === id ? "active" : ""}" type="button" data-qfilter="${id}">
+              <span class="facet-row-left">
+                ${dot ? `<span class="status-dot ${dot}"></span>` : ""}
+                <span>${label}</span>
+              </span>
+              <span class="facet-count">${cnt}</span>
+            </button>
+          `).join("")}
+        </div>
+
+        ${tax.stage ? renderFacetGroup("设计阶段", "stage", tax.stage.options, facets.stage || {}, state.filters.stage) : ""}
+        ${tax.viewpoint ? renderFacetGroup("拍摄视角", "viewpoint", tax.viewpoint.options, facets.viewpoint || {}, state.filters.viewpoint) : ""}
+        ${tax.body_type ? renderFacetGroup("车型分类", "body_type", tax.body_type.options, facets.body_type || {}, state.filters.body_type) : ""}
+        ${tax.domain ? renderFacetGroup("设计领域", "domain", tax.domain.options, facets.domain || {}, state.filters.domain) : ""}
+        ${tax.lighting ? renderFacetGroup("光影环境", "lighting", tax.lighting.options, facets.lighting || {}, state.filters.lighting) : ""}
+
+        ${facets.folder && Object.keys(facets.folder).length ? `
+          <div class="facet-group">
+            <div class="facet-group-title">子目录</div>
+            ${Object.entries(facets.folder).map(([folder, cnt]) => `
+              <button class="facet-row ${state.filters.folder === folder ? "active" : ""}" type="button" data-facet="folder" data-val="${escapeHtml(folder)}">
+                <span class="facet-row-left">${icons.folder(12)}<span>${escapeHtml(folder)}</span></span>
+                <span class="facet-count">${cnt}</span>
+              </button>
+            `).join("")}
+          </div>
+        ` : ""}
+      </aside>
+
+      <section class="gallery-main">
+        <div class="gallery-toolbar">
+          <div class="gallery-toolbar-left">
+            <button class="icon-btn ${state.facetCollapsed ? "" : "active"}" type="button" id="galToggleRail" title="折叠筛选栏 ([)">${icons.panelLeft(14)}</button>
+            <div class="search-box">
+              ${icons.search(13)}
+              <input id="gallerySearchInput" value="${escapeHtml(state.filters.tag)}" placeholder="搜索文件名或 Caption 短语…" />
+              ${state.filters.tag ? `<button class="search-clear" type="button" id="galSearchClear" aria-label="清空">×</button>` : ""}
+            </div>
+            <div class="active-filters">
+              ${pills.map((p) => `
+                <button class="badge info" type="button" data-clear-pill="${p.key}" title="移除筛选">
+                  <span>${escapeHtml(p.label)}</span><span>×</span>
+                </button>
+              `).join("")}
+              ${pills.length > 1 ? `<button class="btn btn-ghost btn-sm" type="button" id="galClearAll">重置</button>` : ""}
+            </div>
+          </div>
+
+          <div class="gallery-toolbar-right">
+            <select id="galSortSel" style="height:28px;font-size:12px" aria-label="排序方式">
+              <option value="name" ${state.filters.sort_by === "name" ? "selected" : ""}>按文件名</option>
+              <option value="status" ${state.filters.sort_by === "status" ? "selected" : ""}>按评审状态</option>
+              <option value="rating" ${state.filters.sort_by === "rating" ? "selected" : ""}>按评分降序</option>
+              <option value="missing" ${state.filters.sort_by === "missing" ? "selected" : ""}>缺标注优先</option>
+              <option value="words" ${state.filters.sort_by === "words" ? "selected" : ""}>按词数降序</option>
+            </select>
+            <div class="segmented" id="galDensitySeg" aria-label="缩略图密度">
+              <button type="button" data-d="sm" class="${state.density === "sm" ? "active" : ""}">S</button>
+              <button type="button" data-d="md" class="${state.density === "md" ? "active" : ""}">M</button>
+              <button type="button" data-d="lg" class="${state.density === "lg" ? "active" : ""}">L</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gallery-scroll">
+          ${state.items.length ? `
+            <div class="gallery-grid density-${state.density}" id="galleryGrid">
+              ${state.items.map((item) => {
+                const selected = state.selection.has(item.name);
+                const role = item.exists?.result ? "result" : "control1";
+                const src = imageUrl(role, item.name, { thumb: true, width: 520, height: 325, refresh: state.imageVersion });
+                const auto = item.automotive || {};
+                const tags = [];
+                if (auto.viewpoint) tags.push(formatLabel("viewpoint", auto.viewpoint));
+                if (auto.body_type) tags.push(formatLabel("body_type", auto.body_type));
+                if (auto.stage && tags.length < 2) tags.push(formatLabel("stage", auto.stage));
+                const shortName = item.name.split("/").pop();
+                return `
+                  <article class="thumb-card ${selected ? "selected" : ""}" data-name="${escapeHtml(item.name)}">
+                    <div class="thumb-media" data-open="${escapeHtml(item.name)}">
+                      <img src="${src}" loading="lazy" alt="${escapeHtml(shortName)}" />
+                      <button class="thumb-check" type="button" data-check="${escapeHtml(item.name)}" aria-label="选中">${icons.check(12)}</button>
+                      <div class="thumb-quick-actions">
+                        <button class="thumb-quick-btn approve" type="button" data-quick="approved" data-qname="${escapeHtml(item.name)}" title="通过 (P)">${icons.check(12)}</button>
+                        <button class="thumb-quick-btn reject" type="button" data-quick="rejected" data-qname="${escapeHtml(item.name)}" title="剔除 (X)">${icons.x(12)}</button>
+                      </div>
+                    </div>
+                    <div class="thumb-info">
+                      <div class="thumb-name-row">
+                        <div class="thumb-name" title="${escapeHtml(item.name)}">
+                          <span class="status-dot ${escapeHtml(item.status || "pending")}"></span>
+                          <span>${escapeHtml(shortName)}</span>
+                        </div>
+                        <span class="thumb-res">${escapeHtml(formatRes(item.resolution))}</span>
+                      </div>
+                      <div class="thumb-tags-row">
+                        ${tags.map((t) => `<span class="badge">${escapeHtml(t)}</span>`).join("")}
+                        ${!item.exists?.txt ? `<span class="badge warn">缺标注</span>` : ""}
+                        ${item.flags?.resolution_mismatch ? `<span class="badge err">尺寸异</span>` : ""}
+                        ${item.rating > 0 ? `<span class="mono" style="margin-left:auto;font-size:10px;color:var(--status-pending)">★${item.rating}</span>` : ""}
+                      </div>
+                    </div>
+                  </article>
+                `;
+              }).join("")}
+            </div>
+          ` : `
+            <div style="padding:64px 20px;text-align:center;color:var(--text-muted)">
+              <p style="margin:0 0 12px;font-size:13px">当前筛选条件下没有匹配条目</p>
+              <button class="btn" type="button" id="galEmptyReset">清除筛选条件</button>
+            </div>
+          `}
+        </div>
+
+        ${selCount > 0 ? `
+          <div class="batch-bar" role="toolbar" aria-label="批量操作">
+            <span class="batch-bar-count">已选 ${selCount} 项</span>
+            <button class="btn btn-sm btn-approved" type="button" id="batchApproveBtn">通过</button>
+            <button class="btn btn-sm btn-danger" type="button" id="batchRejectBtn">剔除</button>
+            <button class="btn btn-sm" type="button" id="batchAttrBtn">赋属性</button>
+            <button class="btn btn-sm" type="button" id="batchCompileBtn">合成 Caption</button>
+            <button class="btn btn-sm" type="button" id="batchInferBtn">推测属性</button>
+            <button class="btn btn-sm" type="button" id="batchPhraseBtn">批量改词</button>
+            <button class="btn btn-sm" type="button" id="batchAiBtn">${icons.spark(12)}<span>AI 标注</span></button>
+            <button class="btn btn-sm btn-ghost" type="button" id="batchClearSel">取消</button>
+          </div>
+        ` : ""}
+      </section>
+    </div>
+  `;
+
+  bindGalleryEvents(host, actions, keepFocus, caretPos);
+}
+
+function bindGalleryEvents(host, actions, keepFocus, caretPos) {
+  host.querySelector("#galToggleRail")?.addEventListener("click", () => {
+    state.facetCollapsed = !state.facetCollapsed;
+    renderGalleryView(host, actions);
+  });
+
+  host.querySelectorAll("[data-qfilter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filters.filter = btn.dataset.qfilter;
+      actions.refreshItems();
+    });
+  });
+
+  host.querySelectorAll("[data-facet]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = btn.dataset.facet;
+      const v = btn.dataset.val;
+      state.filters[f] = state.filters[f] === v ? "" : v;
+      actions.refreshItems();
+    });
+  });
+
+  host.querySelectorAll("[data-clear-pill]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const k = btn.dataset.clearPill;
+      state.filters[k] = k === "filter" ? "all" : "";
+      actions.refreshItems();
+    });
+  });
+
+  host.querySelector("#galClearAll")?.addEventListener("click", () => actions.resetFilters());
+  host.querySelector("#galEmptyReset")?.addEventListener("click", () => actions.resetFilters());
+
+  host.querySelector("#galSortSel")?.addEventListener("change", (e) => {
+    state.filters.sort_by = e.target.value;
+    actions.refreshItems();
+  });
+
+  host.querySelectorAll("#galDensitySeg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.density = btn.dataset.d;
+      savePref("density", state.density);
+      renderGalleryView(host, actions);
+    });
+  });
+
+  const searchInput = host.querySelector("#gallerySearchInput");
+  if (searchInput) {
+    if (keepFocus) {
+      searchInput.focus();
+      if (caretPos !== null) searchInput.setSelectionRange(caretPos, caretPos);
+    }
+    let timer = 0;
+    searchInput.addEventListener("input", () => {
+      state.filters.tag = searchInput.value;
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => actions.refreshItems(), 220);
+    });
+  }
+  host.querySelector("#galSearchClear")?.addEventListener("click", () => {
+    state.filters.tag = "";
+    actions.refreshItems();
+  });
+
+  const toggleSelect = (name, shiftKey) => {
+    const names = state.items.map((it) => it.name);
+    if (shiftKey && state.selectionAnchor && names.includes(state.selectionAnchor)) {
+      const a = names.indexOf(state.selectionAnchor);
+      const b = names.indexOf(name);
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      for (let i = lo; i <= hi; i++) state.selection.add(names[i]);
+    } else if (state.selection.has(name)) {
+      state.selection.delete(name);
+    } else {
+      state.selection.add(name);
+    }
+    state.selectionAnchor = name;
+    state.currentName = name;
+    renderGalleryView(host, actions);
+  };
+
+  host.querySelectorAll("[data-check]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      toggleSelect(btn.dataset.check, e.shiftKey);
+    });
+  });
+
+  host.querySelectorAll("[data-open]").forEach((el) => {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      toggleSelect(el.dataset.open, e.shiftKey);
+    });
+  });
+
+  host.querySelectorAll(".thumb-card").forEach((card) => {
+    card.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button")) return;
+      e.preventDefault();
+      actions.openInWorkbench(card.dataset.name);
+    });
+  });
+
+  host.querySelectorAll("[data-quick]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await actions.setItemStatus(btn.dataset.qname, btn.dataset.quick);
+    });
+  });
+
+  // Batch bar handlers
+  const names = () => Array.from(state.selection);
+
+  host.querySelector("#batchClearSel")?.addEventListener("click", () => {
+    state.selection.clear();
+    renderGalleryView(host, actions);
+  });
+
+  host.querySelector("#batchApproveBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/automotive/batch/annotate", { names: names(), status: "approved" });
+      toast(`已通过 ${res.changed} 项`, "ok");
+      await actions.refreshItems();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#batchRejectBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/automotive/batch/annotate", { names: names(), status: "rejected" });
+      toast(`已剔除 ${res.changed} 项`, "ok");
+      await actions.refreshItems();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#batchInferBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/automotive/batch/infer", { names: names(), overwrite: false });
+      toast(`已为 ${res.changed} 项推测汽车属性`, "ok");
+      await actions.refreshItems();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#batchCompileBtn")?.addEventListener("click", async () => {
+    openModal({
+      title: `批量合成 Caption（${names().length} 项）`,
+      confirmText: "开始合成",
+      bodyHtml: `
+        <div class="form-grid-2">
+          <label class="field"><span>语言</span><select id="bcLang"><option value="en">English</option><option value="zh">简体中文</option></select></label>
+          <label class="field"><span>模式</span><select id="bcMode"><option value="natural">自然语言</option><option value="tag">Tag 逗号标签</option><option value="edit_pair">草图改型指令</option></select></label>
+          <label class="field"><span>已有标注处理</span><select id="bcOverwrite"><option value="skip">跳过已有</option><option value="overwrite">覆盖全部</option><option value="append">追加到末尾</option></select></label>
+          <label class="field"><span>Trigger Word（可选）</span><input id="bcTrigger" placeholder="如：vds_ev" /></label>
+        </div>
+      `,
+      onConfirm: async (el) => {
+        try {
+          const res = await apiPost("/automotive/batch/compile-caption", {
+            names: names(),
+            lang: el.querySelector("#bcLang").value,
+            mode: el.querySelector("#bcMode").value,
+            overwrite_mode: el.querySelector("#bcOverwrite").value,
+            trigger_word: el.querySelector("#bcTrigger").value.trim(),
+          });
+          toast(`已合成 ${res.changed} 项（跳过 ${res.skipped} 项）`, "ok");
+          await actions.refreshItems();
+        } catch (err) { toast(err.message, "error"); }
+      },
+    });
+  });
+
+  host.querySelector("#batchAttrBtn")?.addEventListener("click", () => {
+    const tax = state.taxonomy || {};
+    const fields = ["domain", "stage", "viewpoint", "body_type", "lighting"];
+    openModal({
+      title: `批量赋汽车设计属性（${names().length} 项）`,
+      confirmText: "应用更改",
+      bodyHtml: `
+        <p class="section-note" style="font-size:12px">留空保持原值不变，仅覆盖你选中的字段。</p>
+        <div class="form-grid-2">
+          ${fields.map((f) => `
+            <label class="field">
+              <span>${escapeHtml(tax[f]?.label_zh || f)}</span>
+              <select data-bf="${f}">
+                <option value="">（保持不变）</option>
+                ${(tax[f]?.options || []).map((o) => `<option value="${escapeHtml(o.id)}">${escapeHtml(o.zh)}</option>`).join("")}
+              </select>
+            </label>
+          `).join("")}
+        </div>
+      `,
+      onConfirm: async (el) => {
+        const auto = {};
+        el.querySelectorAll("[data-bf]").forEach((sel) => {
+          if (sel.value) auto[sel.dataset.bf] = sel.value;
+        });
+        if (!Object.keys(auto).length) return true;
+        try {
+          const res = await apiPost("/automotive/batch/annotate", { names: names(), automotive: auto });
+          toast(`已批量更新 ${res.changed} 项属性`, "ok");
+          await actions.refreshItems();
+        } catch (err) { toast(err.message, "error"); }
+      },
+    });
+  });
+
+  host.querySelector("#batchPhraseBtn")?.addEventListener("click", () => {
+    openModal({
+      title: `批量修改 Caption 短语（${names().length} 项）`,
+      confirmText: "执行",
+      bodyHtml: `
+        <label class="field"><span>操作类型</span>
+          <select id="bpOp">
+            <option value="add_after">末尾追加短语</option>
+            <option value="add_before">开头插入短语</option>
+            <option value="delete">删除包含短语</option>
+            <option value="replace">替换短语</option>
+          </select>
+        </label>
+        <label class="field"><span>短语内容 / 旧短语（逗号分隔）</span><input id="bpA" placeholder="例如：studio lighting" /></label>
+        <label class="field"><span>替换为新短语（仅替换模式）</span><input id="bpB" placeholder="留空表示删除" /></label>
+      `,
+      onConfirm: async (el) => {
+        const op = el.querySelector("#bpOp").value;
+        const a = el.querySelector("#bpA").value.trim();
+        const b = el.querySelector("#bpB").value.trim();
+        if (!a) return false;
+        try {
+          let res;
+          if (op === "add_after" || op === "add_before") {
+            res = await apiPost("/batch/add-segments", { names: names(), segments: a.split(/[,，]/), position: op === "add_before" ? "before" : "after" });
+          } else if (op === "delete") {
+            res = await apiPost("/batch/delete-segments", { names: names(), segments: a.split(/[,，]/) });
+          } else {
+            res = await apiPost("/batch/replace-segment", { names: names(), old_segment: a, new_segment: b });
+          }
+          toast(`已修改 ${res.changed || 0} 项 Caption`, "ok");
+          await actions.refreshItems();
+        } catch (err) { toast(err.message, "error"); }
+      },
+    });
+  });
+
+  host.querySelector("#batchAiBtn")?.addEventListener("click", () => actions.startBatchCaption(names()));
+}

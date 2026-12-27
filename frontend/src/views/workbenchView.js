@@ -1,0 +1,717 @@
+import { apiPost, imageUrl } from "../api/client.js";
+import {
+  escapeHtml,
+  formatLabel,
+  formatRes,
+  hasWorkspaceItems,
+  savePref,
+  state,
+} from "../state/store.js";
+import { icons } from "../components/icons.js";
+import { openConfirmModal, openPromptModal, showPopover } from "../components/modal.js";
+import { toast } from "../components/toast.js";
+
+let saveTimer = 0;
+
+function activeRolesFor(item) {
+  const cc = state.workspace?.settings?.control_count ?? 1;
+  const roles = [];
+  for (let i = 1; i <= cc; i++) roles.push(`control${i}`);
+  roles.push("result");
+  return roles.filter((r) => item.exists?.[r]);
+}
+
+function approxWords(text) {
+  const s = String(text || "").trim();
+  if (!s) return 0;
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const ascii = s.split(/\s+/).filter((t) => /[a-zA-Z0-9]/.test(t)).length;
+  return cjk > ascii ? Math.max(1, Math.round(cjk / 2) + ascii) : Math.max(1, ascii);
+}
+
+function renderStageContent(item) {
+  const hasRes = Boolean(item.exists?.result);
+  const hasC1 = Boolean(item.exists?.control1);
+  const refresh = state.imageVersion;
+
+  if (state.peekControl && hasC1) {
+    return `
+      <div class="stage-single">
+        <span class="stage-corner-tag left">瞬时对比 · Control 1</span>
+        <div class="stage-img-transform" id="stageTransform" style="transform:translate(${state.panX}px,${state.panY}px) scale(${state.zoom})">
+          <img src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1" />
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.viewMode === "curtain" && hasRes && hasC1) {
+    const pct = Math.max(0, Math.min(100, state.curtainPos));
+    return `
+      <div class="curtain-frame" id="curtainFrame">
+        <span class="stage-corner-tag left">Control 1 草图</span>
+        <span class="stage-corner-tag right">Result 效果图</span>
+        <img class="curtain-img" id="curtainBaseImg" src="${imageUrl("result", item.name, { refresh })}" alt="Result" />
+        <img class="curtain-img" id="curtainTopImg" src="${imageUrl("control1", item.name, { refresh })}" alt="Control 1"
+             style="clip-path: inset(0 ${100 - pct}% 0 0)" />
+        <div class="curtain-divider" id="curtainDivider" style="left:${pct}%">
+          <div class="curtain-handle" title="拖动对比草图与效果图">${icons.arrowsH(13)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  if (state.viewMode === "compare" || (state.viewMode === "grid" && activeRolesFor(item).length >= 2)) {
+    const roles = state.viewMode === "compare"
+      ? (hasC1 && hasRes ? ["control1", "result"] : activeRolesFor(item))
+      : activeRolesFor(item);
+    const roleLabels = { control1: "Control 1", control2: "Control 2", control3: "Control 3", result: "Result" };
+    return `
+      <div class="stage-grid ${roles.length === 1 ? "cols-1" : ""} ${roles.length > 2 ? "rows-2" : ""}">
+        ${roles.map((r) => `
+          <div class="stage-cell">
+            <span class="stage-cell-meta">${roleLabels[r] || r} · ${escapeHtml(formatRes(item.resolution?.[r]))}</span>
+            <img src="${imageUrl(r, item.name, { refresh })}" alt="${r}" />
+          </div>
+        `).join("")}
+      </div>
+    `;
+  }
+
+  // Default single view
+  const role = hasRes ? "result" : (hasC1 ? "control1" : "");
+  if (!role) return `<div class="stage-empty-slot">该条目没有可用图片</div>`;
+  return `
+    <div class="stage-single" id="stageSingle">
+      <div class="stage-img-transform" id="stageTransform" style="transform:translate(${state.panX}px,${state.panY}px) scale(${state.zoom})">
+        <img src="${imageUrl(role, item.name, { refresh })}" alt="${escapeHtml(item.name)}" />
+      </div>
+    </div>
+  `;
+}
+
+function renderInspector(item) {
+  const tax = state.taxonomy || {};
+  const auto = item.automotive || {};
+  const status = item.status || "pending";
+  const rating = Number(item.rating || 0);
+  const words = approxWords(state.captionDraft);
+  const saveLabelMap = { idle: "", dirty: "未保存", saving: "保存中…", saved: "已自动保存", error: "保存失败" };
+  const segments = String(state.captionDraft || "")
+    .split(/[,，;\n；。]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return `
+    <section class="insp-section">
+      <div class="triage-row">
+        <button class="triage-btn approved ${status === "approved" ? "active" : ""}" type="button" data-set-status="approved" title="通过 (P)">${icons.check(13)}<span>通过</span></button>
+        <button class="triage-btn pending ${status === "pending" ? "active" : ""}" type="button" data-set-status="pending" title="待审 (U)"><span>待审</span></button>
+        <button class="triage-btn rejected ${status === "rejected" ? "active" : ""}" type="button" data-set-status="rejected" title="剔除 (X)">${icons.x(13)}<span>剔除</span></button>
+      </div>
+      <div class="rating-row">
+        <div class="stars" role="group" aria-label="评分">
+          ${[1, 2, 3, 4, 5].map((n) => `
+            <button class="star-btn ${n <= rating ? "filled" : ""}" type="button" data-rate="${n}" title="${n} 星 (${n})">${icons.star(13, n <= rating)}</button>
+          `).join("")}
+        </div>
+        <button class="btn btn-ghost btn-sm" type="button" id="wbExcludeBtn" title="从导出集中排除（不删源文件）">排除导出</button>
+      </div>
+    </section>
+
+    <section class="insp-section">
+      <div class="insp-head">
+        <span class="insp-title">汽车设计属性</span>
+        <div class="form-row" style="gap:4px">
+          <button class="btn btn-sm" type="button" id="wbInferBtn" title="本地规则推测">推测</button>
+          <button class="btn btn-sm" type="button" id="wbAiExtractBtn" title="调用当前 AI 后端识别 JSON 属性">${icons.spark(11)}<span>AI 识别</span></button>
+        </div>
+      </div>
+
+      ${(state.singleFields || []).map((field) => {
+        const cfg = tax[field];
+        if (!cfg) return "";
+        return `
+          <div class="tax-block">
+            <span class="tax-label">${escapeHtml(cfg.label_zh)}</span>
+            <div class="chip-group">
+              ${cfg.options.map((opt) => `
+                <button class="tax-chip ${auto[field] === opt.id ? "selected" : ""}" type="button"
+                        data-tax-single="${field}" data-tax-val="${escapeHtml(opt.id)}">${escapeHtml(opt.zh)}</button>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }).join("")}
+
+      ${(state.multiFields || []).map((field) => {
+        const cfg = tax[field];
+        if (!cfg) return "";
+        const activeList = Array.isArray(auto[field]) ? auto[field] : [];
+        return `
+          <div class="tax-block">
+            <span class="tax-label">${escapeHtml(cfg.label_zh)}</span>
+            <div class="chip-group">
+              ${cfg.options.map((opt) => `
+                <button class="tax-chip multi ${activeList.includes(opt.id) ? "selected" : ""}" type="button"
+                        data-tax-multi="${field}" data-tax-val="${escapeHtml(opt.id)}">${escapeHtml(opt.zh)}</button>
+              `).join("")}
+            </div>
+          </div>
+        `;
+      }).join("")}
+
+      <label class="tax-block">
+        <span class="tax-label">设计备注（随合成拼入 Caption）</span>
+        <input id="wbAutoNotes" value="${escapeHtml(auto.notes || "")}" placeholder="如：liquid silver paint, brushed wheels" />
+      </label>
+
+      <div class="form-row">
+        <button class="btn btn-primary btn-sm" type="button" id="wbCompileEnBtn" style="flex:1">${icons.wand(11)}<span>合成 EN</span></button>
+        <button class="btn btn-sm" type="button" id="wbCompileZhBtn" style="flex:1">合成中文</button>
+        <button class="btn btn-sm" type="button" id="wbCompilePairBtn" title="生成草图到效果图的图生图指令">改型指令</button>
+      </div>
+    </section>
+
+    <section class="insp-section">
+      <div class="insp-head">
+        <span class="insp-title">Caption 精标</span>
+        <div class="form-row" style="gap:4px">
+          <button class="btn btn-sm" type="button" id="wbGlobalLexBtn" title="查看高频全局短语">词库</button>
+          <button class="btn btn-sm" type="button" id="wbTranslateBtn" title="翻译为中文">${icons.translate(11)}</button>
+          <button class="btn btn-sm" type="button" id="wbAiCaptionBtn" title="AI 生成 Caption (⌘Enter)">${icons.spark(11)}<span>AI</span></button>
+        </div>
+      </div>
+
+      <textarea class="caption-textarea" id="wbCaptionInput" placeholder="编辑自然语言 Caption，或点击上方「合成 EN」由汽车属性自动生成…">${escapeHtml(state.captionDraft)}</textarea>
+      <div class="caption-meta-row">
+        <span class="mono" id="wbWordCount">${words} 词 · ${segments.length} 片段</span>
+        <span class="save-indicator ${state.saveState}" id="wbSaveState">${saveLabelMap[state.saveState] || ""}</span>
+      </div>
+
+      <div class="phrase-chips" id="wbPhraseChips">
+        ${segments.map((seg, i) => `
+          <span class="phrase-chip" title="${escapeHtml(seg)}">
+            <span>${escapeHtml(seg)}</span>
+            <button type="button" data-del-seg="${i}" aria-label="移除片段">×</button>
+          </span>
+        `).join("")}
+      </div>
+
+      ${state.translatedText ? `<div class="translated-preview" id="wbTranslatedBox">${escapeHtml(state.translatedText)}</div>` : ""}
+
+      <div class="tax-block">
+        <div class="insp-head">
+          <span class="tax-label">快捷短语</span>
+          <button class="btn btn-ghost btn-sm" type="button" id="wbAddQuickBtn" style="height:18px;font-size:10px">+ 添加</button>
+        </div>
+        <div class="chip-group">
+          ${state.quickPhrases.map((p) => `<button class="quick-phrase-chip" type="button" data-quick-phrase="${escapeHtml(p)}">${escapeHtml(p)}</button>`).join("")}
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+export function renderWorkbenchView(host, actions) {
+  if (!hasWorkspaceItems()) {
+    host.innerHTML = `
+      <div class="empty-studio">
+        <div class="empty-card">
+          <h1>尚未加载数据集</h1>
+          <p>请先打开本地目录或加载内置汽车设计示例集，再进入影棚精标工作台。</p>
+          <div class="empty-actions">
+            <button class="btn btn-primary" type="button" id="wbEmptyDemo">体验汽车设计示例集</button>
+            <button class="btn" type="button" id="wbEmptyOpen">打开本地目录</button>
+          </div>
+        </div>
+      </div>
+    `;
+    host.querySelector("#wbEmptyDemo")?.addEventListener("click", () => actions.loadDemo());
+    host.querySelector("#wbEmptyOpen")?.addEventListener("click", () => actions.openWorkspaceDrawer("dirs"));
+    return;
+  }
+
+  const item = state.currentItem;
+  const idx = state.items.findIndex((x) => x.name === state.currentName);
+  const resMismatch = Boolean(item?.flags?.resolution_mismatch);
+
+  host.innerHTML = `
+    <div class="workbench-layout">
+      <aside class="filmstrip-rail ${state.filmCollapsed ? "collapsed" : ""}" aria-label="胶片队列">
+        <div class="rail-head">
+          <span class="mono">${idx >= 0 ? `${idx + 1} / ${state.items.length}` : state.items.length}</span>
+          <button class="icon-btn" type="button" id="wbCollapseFilm" style="width:22px;height:22px" title="折叠胶片栏 ([)">${icons.panelLeft(13)}</button>
+        </div>
+        <div class="filmstrip-list" id="wbFilmList">
+          ${state.items.map((it) => {
+            const role = it.exists?.result ? "result" : "control1";
+            const shortName = it.name.split("/").pop();
+            return `
+              <button class="film-item ${it.name === state.currentName ? "active" : ""}" type="button" data-film="${escapeHtml(it.name)}">
+                <div class="film-thumb-wrap">
+                  <img src="${imageUrl(role, it.name, { thumb: true, width: 280, height: 175, refresh: state.imageVersion })}" loading="lazy" alt="" />
+                  <span class="status-dot film-status-dot ${escapeHtml(it.status || "pending")}"></span>
+                </div>
+                <div class="film-name-row">
+                  <span class="film-name">${escapeHtml(shortName)}</span>
+                  ${!it.exists?.txt ? `<span style="font-size:9px;color:var(--status-pending)">缺</span>` : ""}
+                </div>
+              </button>
+            `;
+          }).join("")}
+        </div>
+      </aside>
+
+      <section class="canvas-column">
+        <div class="canvas-toolbar">
+          <div class="canvas-toolbar-left">
+            ${state.filmCollapsed ? `<button class="icon-btn" type="button" id="wbExpandFilm" title="展开胶片栏 ([)">${icons.panelLeft(13)}</button>` : ""}
+            <button class="icon-btn" type="button" id="wbPrevBtn" title="上一张 (← / K)" ${idx <= 0 ? "disabled" : ""}>${icons.chevronLeft(14)}</button>
+            <button class="icon-btn" type="button" id="wbNextBtn" title="下一张 (→ / J)" ${idx < 0 || idx >= state.items.length - 1 ? "disabled" : ""}>${icons.chevronRight(14)}</button>
+            ${item ? `
+              <button class="canvas-filename" type="button" id="wbRenameBtn" title="点击重命名">${escapeHtml(item.name)}</button>
+              <span class="canvas-res">${escapeHtml(formatRes(item.resolution?.result))}</span>
+              ${resMismatch ? `<button class="badge err" type="button" id="wbMatchResBtn" title="点击将控制图对齐至结果图尺寸">尺寸不一致 · 对齐</button>` : ""}
+            ` : ""}
+          </div>
+
+          <div class="canvas-toolbar-right">
+            <div class="segmented" id="wbViewModeSeg">
+              <button type="button" data-vm="single" class="${state.viewMode === "single" ? "active" : ""}">单图</button>
+              <button type="button" data-vm="curtain" class="${state.viewMode === "curtain" ? "active" : ""}" title="草图与效果图卷帘对比">卷帘</button>
+              <button type="button" data-vm="compare" class="${state.viewMode === "compare" ? "active" : ""}">并排</button>
+              <button type="button" data-vm="grid" class="${state.viewMode === "grid" ? "active" : ""}">多图</button>
+            </div>
+            ${item?.exists?.control1 && item?.exists?.result ? `<button class="icon-btn" type="button" id="wbSwapRolesBtn" title="互换 Control 1 与 Result">${icons.swap(13)}</button>` : ""}
+            <button class="btn btn-ghost btn-sm mono" type="button" id="wbZoomResetBtn" title="重置缩放 (0)">${Math.round(state.zoom * 100)}%</button>
+            ${state.inspectorCollapsed ? `<button class="icon-btn" type="button" id="wbExpandInsp" title="展开精标栏 (])">${icons.panelRight(13)}</button>` : ""}
+          </div>
+        </div>
+
+        <div class="canvas-stage" id="wbCanvasStage">
+          ${item ? renderStageContent(item) : `<div class="stage-empty-slot">请从左侧队列选择条目</div>`}
+        </div>
+      </section>
+
+      <aside class="inspector-rail ${state.inspectorCollapsed ? "collapsed" : ""}" aria-label="精标面板">
+        <div class="rail-head">
+          <span>精标与属性</span>
+          <button class="icon-btn" type="button" id="wbCollapseInsp" style="width:22px;height:22px" title="折叠精标栏 (])">${icons.panelRight(13)}</button>
+        </div>
+        <div class="inspector-scroll" id="wbInspectorScroll">
+          ${item ? renderInspector(item) : ""}
+        </div>
+      </aside>
+    </div>
+  `;
+
+  bindWorkbenchEvents(host, actions, item);
+}
+
+/**
+ * 局部刷新中央画布（用于按住 Space 瞬时对比控制图时避免重建右侧编辑器）
+ */
+export function updateCanvasStageOnly() {
+  const stage = document.querySelector("#wbCanvasStage");
+  if (!stage || !state.currentItem) return;
+  stage.innerHTML = renderStageContent(state.currentItem);
+  bindCanvasInteractions(stage);
+}
+
+function bindCanvasInteractions(stage) {
+  // Split curtain drag
+  const frame = stage.querySelector("#curtainFrame");
+  const topImg = stage.querySelector("#curtainTopImg");
+  const divider = stage.querySelector("#curtainDivider");
+  if (frame && topImg && divider) {
+    let dragging = false;
+    const updateAt = (clientX) => {
+      const rect = frame.getBoundingClientRect();
+      if (!rect.width) return;
+      const pct = Math.max(0, Math.min(100, ((clientX - rect.left) / rect.width) * 100));
+      state.curtainPos = pct;
+      topImg.style.clipPath = `inset(0 ${100 - pct}% 0 0)`;
+      divider.style.left = `${pct}%`;
+    };
+    const onMove = (e) => {
+      if (!dragging) return;
+      const x = e.touches ? e.touches[0].clientX : e.clientX;
+      updateAt(x);
+    };
+    const onUp = () => {
+      dragging = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    const onDown = (e) => {
+      dragging = true;
+      updateAt(e.clientX);
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", onUp);
+    };
+    frame.addEventListener("pointerdown", onDown);
+    return;
+  }
+
+  // Single image zoom & pan
+  const single = stage.querySelector("#stageSingle");
+  const tx = stage.querySelector("#stageTransform");
+  if (single && tx) {
+    const apply = () => {
+      tx.style.transform = `translate(${state.panX}px,${state.panY}px) scale(${state.zoom})`;
+      const zr = document.querySelector("#wbZoomResetBtn");
+      if (zr) zr.textContent = `${Math.round(state.zoom * 100)}%`;
+    };
+    single.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 1.12 : 0.89;
+      state.zoom = Math.max(0.4, Math.min(6, state.zoom * delta));
+      apply();
+    }, { passive: false });
+
+    let dragging = false;
+    let sx = 0;
+    let sy = 0;
+    single.addEventListener("pointerdown", (e) => {
+      if (state.zoom <= 1.01) return;
+      dragging = true;
+      sx = e.clientX - state.panX;
+      sy = e.clientY - state.panY;
+      single.classList.add("dragging");
+      single.setPointerCapture(e.pointerId);
+    });
+    single.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      state.panX = e.clientX - sx;
+      state.panY = e.clientY - sy;
+      apply();
+    });
+    const end = () => {
+      dragging = false;
+      single.classList.remove("dragging");
+    };
+    single.addEventListener("pointerup", end);
+    single.addEventListener("pointercancel", end);
+  }
+}
+
+function updateSaveIndicator(status) {
+  state.saveState = status;
+  const el = document.querySelector("#wbSaveState");
+  if (!el) return;
+  const map = { idle: "", dirty: "未保存", saving: "保存中…", saved: "已自动保存", error: "保存失败" };
+  el.className = `save-indicator ${status}`;
+  el.textContent = map[status] || "";
+}
+
+function refreshPhraseChipsOnly(text) {
+  const wrap = document.querySelector("#wbPhraseChips");
+  const wc = document.querySelector("#wbWordCount");
+  const segments = String(text || "").split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+  if (wc) wc.textContent = `${approxWords(text)} 词 · ${segments.length} 片段`;
+  if (!wrap) return;
+  wrap.innerHTML = segments.map((seg, i) => `
+    <span class="phrase-chip" title="${escapeHtml(seg)}">
+      <span>${escapeHtml(seg)}</span>
+      <button type="button" data-del-seg="${i}" aria-label="移除片段">×</button>
+    </span>
+  `).join("");
+  wrap.querySelectorAll("[data-del-seg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const idx = Number(btn.dataset.delSeg);
+      const next = segments.filter((_, i) => i !== idx).join(", ");
+      const box = document.querySelector("#wbCaptionInput");
+      if (box) box.value = next;
+      state.captionDraft = next;
+      scheduleSaveCaption();
+      refreshPhraseChipsOnly(next);
+    });
+  });
+}
+
+function scheduleSaveCaption() {
+  window.clearTimeout(saveTimer);
+  updateSaveIndicator("dirty");
+  saveTimer = window.setTimeout(() => flushCaptionSave(), 450);
+}
+
+export async function flushCaptionSave() {
+  window.clearTimeout(saveTimer);
+  if (!state.currentName || state.captionDraft === state.captionSaved) return true;
+  const targetName = state.currentName;
+  const text = state.captionDraft;
+  updateSaveIndicator("saving");
+  try {
+    const res = await apiPost("/item/save", { name: targetName, text });
+    if (state.currentName === targetName) {
+      state.currentItem = res.item;
+      state.captionSaved = res.item.text || "";
+      updateSaveIndicator("saved");
+    }
+    const row = state.items.find((x) => x.name === targetName);
+    if (row) {
+      row.exists = res.item.exists;
+      row.caption_preview = (res.item.text || "").slice(0, 120);
+      row.caption_words = res.item.caption_words || 0;
+    }
+    return true;
+  } catch (err) {
+    updateSaveIndicator("error");
+    toast(`保存失败：${err.message}`, "error");
+    return false;
+  }
+}
+
+function bindWorkbenchEvents(host, actions, item) {
+  host.querySelector("#wbCollapseFilm")?.addEventListener("click", () => { state.filmCollapsed = true; renderWorkbenchView(host, actions); });
+  host.querySelector("#wbExpandFilm")?.addEventListener("click", () => { state.filmCollapsed = false; renderWorkbenchView(host, actions); });
+  host.querySelector("#wbCollapseInsp")?.addEventListener("click", () => { state.inspectorCollapsed = true; renderWorkbenchView(host, actions); });
+  host.querySelector("#wbExpandInsp")?.addEventListener("click", () => { state.inspectorCollapsed = false; renderWorkbenchView(host, actions); });
+
+  host.querySelectorAll("[data-film]").forEach((btn) => {
+    btn.addEventListener("click", () => actions.selectItem(btn.dataset.film));
+  });
+  host.querySelector("#wbPrevBtn")?.addEventListener("click", () => actions.stepItem(-1));
+  host.querySelector("#wbNextBtn")?.addEventListener("click", () => actions.stepItem(1));
+
+  host.querySelectorAll("#wbViewModeSeg button").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.viewMode = btn.dataset.vm;
+      state.zoom = 1;
+      state.panX = 0;
+      state.panY = 0;
+      savePref("viewMode", state.viewMode);
+      renderWorkbenchView(host, actions);
+    });
+  });
+
+  host.querySelector("#wbZoomResetBtn")?.addEventListener("click", () => {
+    state.zoom = 1;
+    state.panX = 0;
+    state.panY = 0;
+    updateCanvasStageOnly();
+    const zr = host.querySelector("#wbZoomResetBtn");
+    if (zr) zr.textContent = "100%";
+  });
+
+  const stage = host.querySelector("#wbCanvasStage");
+  if (stage) bindCanvasInteractions(stage);
+
+  // Scroll active filmstrip item into view
+  const activeFilm = host.querySelector(".film-item.active");
+  if (activeFilm) activeFilm.scrollIntoView({ block: "nearest" });
+
+  if (!item) return;
+
+  host.querySelector("#wbRenameBtn")?.addEventListener("click", async () => {
+    const newBase = await openPromptModal({ title: "重命名条目", message: "将同步重命名所有控制图、结果图与同名 .txt 文件。", defaultValue: item.name.split("/").pop() });
+    if (!newBase) return;
+    try {
+      const res = await apiPost("/item/rename", { name: item.name, new_name: newBase });
+      state.currentName = res.new_name;
+      state.workspace = res.workspace;
+      await actions.refreshItems();
+      toast("重命名成功", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#wbMatchResBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/images/item/match-result", { name: item.name });
+      state.currentItem = res.item;
+      state.imageVersion += 1;
+      renderWorkbenchView(host, actions);
+      toast("控制图尺寸已对齐至结果图", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#wbSwapRolesBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/item/swap-roles", { name: item.name, source_role: "control1", target_role: "result" });
+      state.currentItem = res.item;
+      state.imageVersion += 1;
+      renderWorkbenchView(host, actions);
+      toast("已互换 Control 1 与 Result", "ok");
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelectorAll("[data-set-status]").forEach((btn) => {
+    btn.addEventListener("click", () => actions.setItemStatus(item.name, btn.dataset.setStatus));
+  });
+
+  host.querySelectorAll("[data-rate]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const n = Number(btn.dataset.rate);
+      const next = item.rating === n ? 0 : n;
+      await actions.updateItemAnnotation(item.name, { rating: next });
+    });
+  });
+
+  host.querySelector("#wbExcludeBtn")?.addEventListener("click", async () => {
+    const ok = await openConfirmModal({ title: "从导出集中排除", message: `将 "${item.name}" 从导出集中排除？（源文件不会被删除，可在工作区抽屉恢复）`, confirmText: "排除" });
+    if (!ok) return;
+    try {
+      await apiPost("/item/delete", { name: item.name });
+      toast("已排除该条目", "ok");
+      await actions.refreshItems();
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  // Automotive single/multi taxonomy chips
+  host.querySelectorAll("[data-tax-single]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = btn.dataset.taxSingle;
+      const v = btn.dataset.taxVal;
+      const cur = item.automotive?.[f] || "";
+      actions.updateItemAnnotation(item.name, { automotive: { [f]: cur === v ? "" : v } });
+    });
+  });
+
+  host.querySelectorAll("[data-tax-multi]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = btn.dataset.taxMulti;
+      const v = btn.dataset.taxVal;
+      const list = Array.isArray(item.automotive?.[f]) ? [...item.automotive[f]] : [];
+      const i = list.indexOf(v);
+      if (i >= 0) list.splice(i, 1);
+      else list.push(v);
+      actions.updateItemAnnotation(item.name, { automotive: { [f]: list } });
+    });
+  });
+
+  let notesTimer = 0;
+  const notesInput = host.querySelector("#wbAutoNotes");
+  notesInput?.addEventListener("input", () => {
+    if (state.currentItem?.automotive) {
+      state.currentItem.automotive.notes = notesInput.value;
+    }
+    window.clearTimeout(notesTimer);
+    notesTimer = window.setTimeout(() => {
+      actions.updateItemAnnotation(item.name, { automotive: { notes: notesInput.value } }, { silentRerender: true });
+    }, 450);
+  });
+
+  host.querySelector("#wbInferBtn")?.addEventListener("click", async () => {
+    try {
+      const res = await apiPost("/automotive/batch/infer", { names: [item.name], overwrite: false });
+      toast(res.changed ? "已根据文件名与文本推测属性" : "未发现新增可推测字段", "info");
+      await actions.selectItem(item.name, { force: true });
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#wbAiExtractBtn")?.addEventListener("click", () => actions.aiExtractCurrent());
+
+  const compile = async (lang, mode) => {
+    try {
+      const res = await apiPost("/automotive/item/compile-caption", { name: item.name, lang, mode, save: true });
+      state.currentItem = res.item;
+      state.captionDraft = res.caption || "";
+      state.captionSaved = state.captionDraft;
+      const box = host.querySelector("#wbCaptionInput");
+      if (box) box.value = state.captionDraft;
+      refreshPhraseChipsOnly(state.captionDraft);
+      updateSaveIndicator("saved");
+      toast(`已合成并保存 ${lang === "zh" ? "中文" : "英文"} Caption`, "ok");
+    } catch (err) { toast(err.message, "error"); }
+  };
+
+  host.querySelector("#wbCompileEnBtn")?.addEventListener("click", () => compile("en", "natural"));
+  host.querySelector("#wbCompileZhBtn")?.addEventListener("click", () => compile("zh", "natural"));
+  host.querySelector("#wbCompilePairBtn")?.addEventListener("click", () => compile("en", "edit_pair"));
+
+  // Caption input (never re-renders editor DOM while typing!)
+  const capBox = host.querySelector("#wbCaptionInput");
+  if (capBox) {
+    capBox.addEventListener("input", () => {
+      state.captionDraft = capBox.value;
+      refreshPhraseChipsOnly(capBox.value);
+      scheduleSaveCaption();
+    });
+  }
+
+  // Delete phrase chips
+  host.querySelectorAll("[data-del-seg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const segments = String(state.captionDraft || "").split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+      const next = segments.filter((_, i) => i !== Number(btn.dataset.delSeg)).join(", ");
+      if (capBox) capBox.value = next;
+      state.captionDraft = next;
+      refreshPhraseChipsOnly(next);
+      scheduleSaveCaption();
+    });
+  });
+
+  // Quick phrases
+  host.querySelectorAll("[data-quick-phrase]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const phrase = btn.dataset.quickPhrase;
+      const cur = (state.captionDraft || "").trim();
+      const next = cur ? `${cur.replace(/[,，\s]+$/, "")}, ${phrase}` : phrase;
+      if (capBox) capBox.value = next;
+      state.captionDraft = next;
+      refreshPhraseChipsOnly(next);
+      scheduleSaveCaption();
+    });
+  });
+
+  host.querySelector("#wbAddQuickBtn")?.addEventListener("click", async () => {
+    const val = await openPromptModal({ title: "添加快捷短语", placeholder: "例如：aerodynamic forged wheels" });
+    if (!val || !val.trim()) return;
+    if (!state.quickPhrases.includes(val.trim())) {
+      state.quickPhrases.push(val.trim());
+      savePref("quickPhrases", state.quickPhrases);
+      renderWorkbenchView(host, actions);
+    }
+  });
+
+  host.querySelector("#wbAiCaptionBtn")?.addEventListener("click", () => actions.captionCurrent());
+
+  host.querySelector("#wbTranslateBtn")?.addEventListener("click", async () => {
+    if (!state.captionDraft.trim()) return;
+    try {
+      toast("正在翻译…", "info", 1500);
+      const res = await apiPost("/translate", { text: state.captionDraft });
+      state.translatedText = res.translated || "";
+      renderWorkbenchView(host, actions);
+    } catch (err) { toast(err.message, "error"); }
+  });
+
+  host.querySelector("#wbGlobalLexBtn")?.addEventListener("click", (e) => {
+    const segs = state.globalSegments || [];
+    showPopover({
+      anchor: e.currentTarget,
+      html: `
+        <div class="popover-head"><input id="popLexSearch" placeholder="筛选全局高频短语 (${segs.length})" style="width:100%;height:26px" /></div>
+        <div class="popover-list" id="popLexList"></div>
+      `,
+      onMount: (panel, close) => {
+        const list = panel.querySelector("#popLexList");
+        const input = panel.querySelector("#popLexSearch");
+        const draw = (q = "") => {
+          const rows = segs.filter((s) => !q || s.segment.toLowerCase().includes(q.toLowerCase())).slice(0, 60);
+          list.innerHTML = rows.length ? rows.map((r) => `
+            <button class="popover-row" type="button" data-seg="${escapeHtml(r.segment)}">
+              <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(r.segment)}</span>
+              <span class="mono" style="font-size:10px;color:var(--text-muted)">${r.count}</span>
+            </button>
+          `).join("") : `<div style="padding:14px;text-align:center;color:var(--text-muted);font-size:11px">暂无短语</div>`;
+          list.querySelectorAll("[data-seg]").forEach((row) => {
+            row.addEventListener("click", () => {
+              const cur = (state.captionDraft || "").trim();
+              const next = cur ? `${cur.replace(/[,，\s]+$/, "")}, ${row.dataset.seg}` : row.dataset.seg;
+              if (capBox) capBox.value = next;
+              state.captionDraft = next;
+              refreshPhraseChipsOnly(next);
+              scheduleSaveCaption();
+              close();
+            });
+          });
+        };
+        draw();
+        input?.addEventListener("input", () => draw(input.value));
+        input?.focus();
+      },
+    });
+  });
+}

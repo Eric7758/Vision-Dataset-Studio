@@ -1,19 +1,22 @@
 """条目 CRUD 端点。"""
 from __future__ import annotations
 
+from typing import Optional
+
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 
 from core.dataset_workspace import DatasetWorkspace
 from server.dependencies import get_workspace, touch_active_project_content
+from server.thumbnails import get_or_render_thumbnail
 
 router = APIRouter()
 
 
 class ItemSaveRequest(BaseModel):
     name: str = ""
-    text: str = ""
+    text: Optional[str] = None
     segments: list[str] = []
     tags: list[str] = []
 
@@ -30,6 +33,13 @@ class ItemCloneRequest(BaseModel):
 class ItemSwapRolesRequest(BaseModel):
     name: str = ""
     source_role: str = ""
+    target_role: str = ""
+
+
+class ItemSwapImagesRequest(BaseModel):
+    source_name: str = ""
+    source_role: str = ""
+    target_name: str = ""
     target_role: str = ""
 
 
@@ -100,6 +110,16 @@ def list_items(
     match_mode: str = Query("contains"),
     detail: str = Query("0"),
     global_segments: str = Query("1"),
+    status: str = Query(""),
+    domain: str = Query(""),
+    stage: str = Query(""),
+    viewpoint: str = Query(""),
+    body_type: str = Query(""),
+    lighting: str = Query(""),
+    feature: str = Query(""),
+    folder: str = Query(""),
+    min_rating: int = Query(0),
+    sort_by: str = Query("name"),
 ):
     data = ws.list_items(
         filter_mode=filter,
@@ -108,6 +128,16 @@ def list_items(
         match_mode=match_mode,
         detail=detail in {"1", "true", "yes"},
         include_global_segments=global_segments not in {"0", "false", "no"},
+        status=status,
+        domain=domain,
+        stage=stage,
+        viewpoint=viewpoint,
+        body_type=body_type,
+        lighting=lighting,
+        feature=feature,
+        folder=folder,
+        min_rating=min_rating,
+        sort_by=sort_by,
     )
     return {"ok": True, "workspace": ws.get_workspace_summary(), **data}
 
@@ -115,7 +145,7 @@ def list_items(
 @router.get("/item")
 def get_item(name: str = Query(""), ws: DatasetWorkspace = Depends(get_workspace)):
     if not name:
-        return {"ok": False, "error": "Missing item name."}
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Missing item name.", "error_code": "invalid_request"})
     return {"ok": True, "item": ws.get_item(name)}
 
 
@@ -127,40 +157,45 @@ def get_image(
     thumb: str = Query("0"),
     width: int = Query(320),
     height: int = Query(220),
+    refresh: str = Query(""),
+    workspace: str = Query(""),
 ):
     if not name:
-        return {"ok": False, "error": "Missing item name."}
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Missing item name.", "error_code": "invalid_request"})
     path = ws.resolve_image_path(role, name)
     if not path or not path.exists():
-        return {"ok": False, "error": "Image not found."}
+        return JSONResponse(status_code=404, content={"ok": False, "error": "Image not found.", "error_code": "not_found"})
     suffix = path.suffix.lower()
-    content_types = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp", ".gif": "image/gif", ".bmp": "image/bmp", ".tiff": "image/tiff", ".avif": "image/avif"}
+    content_types = {
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".jfif": "image/jpeg",
+        ".png": "image/png",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".bmp": "image/bmp",
+        ".tiff": "image/tiff",
+        ".tif": "image/tiff",
+        ".avif": "image/avif",
+    }
     ct = content_types.get(suffix, "application/octet-stream")
     if thumb != "1":
-        return Response(content=path.read_bytes(), media_type=ct)
-    # Thumbnail rendering
-    import io
-
-    from PIL import Image
-    w, h = max(width, 32), max(height, 32)
-    with Image.open(path) as img:
-        if img.mode not in {"RGB", "RGBA"}:
-            img = img.convert("RGBA" if "A" in img.getbands() else "RGB")
-        img.thumbnail((w, h))
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True)
-        return Response(content=buf.getvalue(), media_type="image/png")
+        return Response(content=path.read_bytes(), media_type=ct, headers={"Cache-Control": "no-cache"})
+    data, mime = get_or_render_thumbnail(path, width, height, refresh or workspace)
+    return Response(content=data, media_type=mime, headers={"Cache-Control": "private, max-age=300"})
 
 
 @router.post("/item/save")
 def item_save(req: ItemSaveRequest, ws: DatasetWorkspace = Depends(get_workspace)):
     name = req.name
-    if "text" in req.model_dump() and req.text:
+    if not name:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "Missing item name.", "error_code": "invalid_request"})
+    if req.text is not None:
         item = ws.save_text(name, req.text)
     else:
         segments = req.segments or req.tags
         if not isinstance(segments, list):
-            return {"ok": False, "error": "segments must be a list."}
+            return JSONResponse(status_code=400, content={"ok": False, "error": "segments must be a list.", "error_code": "invalid_request"})
         item = ws.save_segments(name, segments)
     touch_active_project_content()
     return {"ok": True, "item": item}
@@ -183,6 +218,13 @@ def item_clone(req: ItemCloneRequest, ws: DatasetWorkspace = Depends(get_workspa
 @router.post("/item/swap-roles")
 def item_swap_roles(req: ItemSwapRolesRequest, ws: DatasetWorkspace = Depends(get_workspace)):
     result = ws.swap_item_roles(req.name, req.source_role, req.target_role)
+    touch_active_project_content()
+    return {"ok": True, **result}
+
+
+@router.post("/item/swap-images")
+def item_swap_images(req: ItemSwapImagesRequest, ws: DatasetWorkspace = Depends(get_workspace)):
+    result = ws.swap_item_images(req.source_name, req.source_role, req.target_name, req.target_role)
     touch_active_project_content()
     return {"ok": True, **result}
 

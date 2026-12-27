@@ -55,7 +55,7 @@ class _StateProxy:
 
     _STATE_ATTRS = frozenset({
         "dirs", "files", "txt_files", "txt_content", "caption_overrides",
-        "caption_deleted", "excluded_names", "file_names", "_image_sizes",
+        "caption_deleted", "excluded_names", "annotations", "file_names", "_image_sizes",
         "_resolution_mismatch", "_resolution_index_ready", "_global_segments_cache",
         "_global_segments_dirty", "_workspace_folders", "control_count",
         "ignore_tokens", "workspace_key",
@@ -89,6 +89,7 @@ class WorkspaceState:
         self.caption_overrides: dict[str, str] = {}
         self.caption_deleted: set[str] = set()
         self.excluded_names: set[str] = set()
+        self.annotations: dict[str, dict] = {}
         self.file_names: list[str] = []
         self._image_sizes: dict[tuple[str, str], Optional[tuple[int, int]]] = {}
         self._resolution_mismatch: set[str] = set()
@@ -107,6 +108,7 @@ class WorkspaceState:
         self.caption_overrides = {}
         self.caption_deleted = set()
         self.excluded_names = set()
+        self.annotations = {}
         self._image_sizes = {}
         self._resolution_mismatch = set()
         self._resolution_index_ready = False
@@ -156,10 +158,13 @@ class WorkspaceStateStore:
         return self._state_dir / f"{key}.json"
 
     def _load_workspace_state(self) -> None:
+        from core.automotive_taxonomy import normalize_item_annotation
+
         s = self._state
         s.caption_overrides = {}
         s.caption_deleted = set()
         s.excluded_names = set()
+        s.annotations = {}
         s._workspace_folders = set()
         state_path = self._workspace_state_path()
         if not state_path.exists():
@@ -181,6 +186,13 @@ class WorkspaceStateStore:
         excluded = data.get("excluded", [])
         if isinstance(excluded, list):
             s.excluded_names = {str(name) for name in excluded}
+        raw_annotations = data.get("annotations", {})
+        if isinstance(raw_annotations, dict):
+            s.annotations = {
+                str(name): normalize_item_annotation(val, merge=False)
+                for name, val in raw_annotations.items()
+                if isinstance(val, dict)
+            }
         folders = data.get("folders", [])
         if isinstance(folders, list):
             s._workspace_folders = {clean_relative_folder(folder) for folder in folders if str(folder or "").strip()}
@@ -196,6 +208,7 @@ class WorkspaceStateStore:
             "captions": dict(sorted(s.caption_overrides.items())),
             "caption_deleted": sorted(s.caption_deleted, key=_natural_key),
             "excluded": sorted(s.excluded_names, key=_natural_key),
+            "annotations": dict(sorted(s.annotations.items())),
             "folders": sorted(s._workspace_folders, key=_natural_key),
         }
         self._workspace_state_path().write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -215,6 +228,11 @@ class WorkspaceStateStore:
             if name not in s.caption_deleted
         }
         s.excluded_names = {name for name in s.excluded_names if name in valid_names}
+        s.annotations = {
+            name: val
+            for name, val in s.annotations.items()
+            if name in valid_names
+        }
         for name, content in s.caption_overrides.items():
             s.txt_content[name] = content
         for name in s.caption_deleted:

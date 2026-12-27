@@ -251,6 +251,10 @@ class BatchOperations(_StateProxy):
             rename_map.get(name, name): content
             for name, content in self.caption_overrides.items()
         }
+        self.annotations = {
+            rename_map.get(name, name): val
+            for name, val in self.annotations.items()
+        }
         self.caption_deleted = {rename_map.get(name, name) for name in self.caption_deleted}
         self.excluded_names = {rename_map.get(name, name) for name in self.excluded_names}
         self._image_sizes.clear()
@@ -712,6 +716,8 @@ class BatchOperations(_StateProxy):
             self.txt_content[new_name] = self.txt_content.pop(name)
         if name in self.caption_overrides:
             self.caption_overrides[new_name] = self.caption_overrides.pop(name)
+        if name in self.annotations:
+            self.annotations[new_name] = self.annotations.pop(name)
         if name in self.caption_deleted:
             self.caption_deleted.discard(name)
             self.caption_deleted.add(new_name)
@@ -870,6 +876,10 @@ class BatchOperations(_StateProxy):
                 updated_names.get(name, name): content
                 for name, content in self.caption_overrides.items()
             }
+            self.annotations = {
+                updated_names.get(name, name): val
+                for name, val in self.annotations.items()
+            }
             self.caption_deleted = {updated_names.get(name, name) for name in self.caption_deleted}
             self.excluded_names = {updated_names.get(name, name) for name in self.excluded_names}
 
@@ -937,6 +947,7 @@ class BatchOperations(_StateProxy):
         if not path_entries:
             self.file_names = [item for item in self.file_names if item != name]
             self.caption_overrides.pop(name, None)
+            self.annotations.pop(name, None)
             self.caption_deleted.discard(name)
             self.excluded_names.discard(name)
             self._workspace._save_workspace_state()
@@ -958,6 +969,7 @@ class BatchOperations(_StateProxy):
                 self.txt_content.pop(name, None)
 
         self.caption_overrides.pop(name, None)
+        self.annotations.pop(name, None)
         self.caption_deleted.discard(name)
         self.excluded_names.discard(name)
         has_remaining = any(name in self.files[role] for role in IMAGE_ROLES) or name in self.txt_files
@@ -976,3 +988,132 @@ class BatchOperations(_StateProxy):
             "removed_name": name if not has_remaining else "",
             "workspace": self._workspace.get_workspace_summary(),
         }
+
+    # ------------------------------------------------------------------
+    # 汽车设计批量结构化标注 / Caption 合成 / 规则推测 / 排除恢复
+    # ------------------------------------------------------------------
+    def batch_update_annotations(
+        self,
+        names: list[str],
+        *,
+        status: Optional[str] = None,
+        rating: Optional[int] = None,
+        automotive: Optional[dict] = None,
+        merge_lists: bool = True,
+    ) -> dict:
+        targets = [n for n in names if n in self.file_names]
+        if not targets:
+            return {"changed": 0, "workspace": self._workspace.get_workspace_summary()}
+        for name in targets:
+            self._workspace.save_annotation(
+                name,
+                status=status,
+                rating=rating,
+                automotive=automotive,
+                merge=True,
+                merge_lists=merge_lists,
+                persist=False,
+            )
+        self._workspace._save_workspace_state()
+        return {"changed": len(targets), "workspace": self._workspace.get_workspace_summary()}
+
+    def batch_compile_captions(
+        self,
+        names: list[str],
+        *,
+        lang: str = "en",
+        trigger_word: str = "",
+        mode: str = "natural",
+        overwrite_mode: str = "skip",
+    ) -> dict:
+        from core.automotive_taxonomy import compile_automotive_caption
+
+        targets = [n for n in names if n in self.file_names]
+        overwrite = str(overwrite_mode or "skip").strip().lower()
+        changed = 0
+        skipped = 0
+        for name in targets:
+            has_cap = self._workspace._has_caption(name)
+            if has_cap and overwrite == "skip":
+                skipped += 1
+                continue
+            ann = self._workspace._get_annotation(name)
+            has_controls = any(
+                name in self.files.get(role, {})
+                for role in CONTROL_ROLES[: max(0, int(self.control_count or 0))]
+            )
+            caption = compile_automotive_caption(
+                ann,
+                lang=lang,
+                trigger_word=trigger_word,
+                mode=mode,
+                has_controls=has_controls,
+            )
+            if not caption:
+                skipped += 1
+                continue
+            if has_cap and overwrite == "append":
+                existing = self.txt_content.get(name, "").strip()
+                caption = f"{existing.rstrip(',，.。 ')}, {caption}" if existing else caption
+            self.txt_content[name] = caption
+            self.caption_overrides[name] = caption
+            self.caption_deleted.discard(name)
+            changed += 1
+        if changed:
+            self._state.mark_global_segments_dirty()
+            self._workspace._save_workspace_state()
+        return {
+            "changed": changed,
+            "skipped": skipped,
+            "workspace": self._workspace.get_workspace_summary(),
+        }
+
+    def batch_infer_annotations(self, names: list[str], *, overwrite: bool = False) -> dict:
+        from core.automotive_taxonomy import MULTI_FIELDS, SINGLE_FIELDS, infer_automotive_metadata
+
+        targets = [n for n in names if n in self.file_names] or list(self.file_names)
+        changed = 0
+        for name in targets:
+            inferred = infer_automotive_metadata(name, self.txt_content.get(name, ""))
+            current = self._workspace._get_annotation(name)["automotive"]
+            patch: dict = {}
+            for f in SINGLE_FIELDS:
+                if inferred[f] and (overwrite or not current.get(f)):
+                    patch[f] = inferred[f]
+            for f in MULTI_FIELDS:
+                if inferred[f]:
+                    if overwrite:
+                        patch[f] = inferred[f]
+                    else:
+                        merged = list(current.get(f) or [])
+                        for tag in inferred[f]:
+                            if tag not in merged:
+                                merged.append(tag)
+                        if merged != current.get(f):
+                            patch[f] = merged
+            if patch:
+                self._workspace.save_annotation(
+                    name,
+                    automotive=patch,
+                    merge=True,
+                    merge_lists=False,
+                    persist=False,
+                )
+                changed += 1
+        if changed:
+            self._workspace._save_workspace_state()
+        return {"changed": changed, "workspace": self._workspace.get_workspace_summary()}
+
+    def restore_excluded(self, names: Optional[list[str]] = None) -> dict:
+        if not self.excluded_names:
+            return {"restored": 0, "workspace": self._workspace.get_workspace_summary()}
+        if names:
+            target_set = {str(n) for n in names if str(n) in self.excluded_names}
+        else:
+            target_set = set(self.excluded_names)
+        if not target_set:
+            return {"restored": 0, "workspace": self._workspace.get_workspace_summary()}
+        self.excluded_names -= target_set
+        self._workspace._save_workspace_state()
+        summary = self._workspace.open_dirs(load_state=True)
+        return {"restored": len(target_set), "workspace": summary}

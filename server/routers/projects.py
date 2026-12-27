@@ -178,6 +178,29 @@ def open_project(req: ProjectOpenRequest, ws: DatasetWorkspace = Depends(get_wor
     }
     if aliases:
         summary = ws.apply_name_aliases(aliases)
+    saved_annotations = workspace_info.get("annotations", {}) if isinstance(workspace_info.get("annotations"), dict) else {}
+    if not saved_annotations and items:
+        saved_annotations = {
+            str(it.get("name", "")): {
+                "status": it.get("status", "pending"),
+                "rating": it.get("rating", 0),
+                "automotive": it.get("automotive", {}),
+            }
+            for it in items
+            if isinstance(it, dict) and it.get("name") and ("status" in it or "automotive" in it)
+        }
+    if saved_annotations:
+        for ann_name, ann_val in saved_annotations.items():
+            if ann_name in ws.file_names and isinstance(ann_val, dict):
+                ws.save_annotation(
+                    ann_name,
+                    status=ann_val.get("status"),
+                    rating=ann_val.get("rating"),
+                    automotive=ann_val.get("automotive"),
+                    merge=False,
+                    persist=False,
+                )
+        summary = ws.get_workspace_summary()
     set_active_project(detail.get("project", {}).get("id", req.id))
     return {
         "ok": True, "workspace": summary,

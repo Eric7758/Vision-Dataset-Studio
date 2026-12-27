@@ -888,12 +888,18 @@ class ProjectStore:
             )
             if isinstance(item.get("tags", []), list):
                 label_items[item_id] = item.get("tags", [])
+            ann_payload = {
+                "status": item.get("status", "pending"),
+                "rating": item.get("rating", 0),
+                "automotive": item.get("automotive", {}),
+            }
             workspace_items.append(
                 {
                     "name": item_id,
                     "source_name": source_name,
                     "roles": row_roles,
                     "caption": caption,
+                    **ann_payload,
                 }
             )
 
@@ -931,6 +937,15 @@ class ProjectStore:
         }
         workspace_settings = dict(summary.get("settings", {}))
         workspace_settings["control_count"] = saved_control_count
+        saved_annotations = {
+            entry["name"]: {
+                "status": entry.get("status", "pending"),
+                "rating": entry.get("rating", 0),
+                "automotive": entry.get("automotive", {}),
+            }
+            for entry in workspace_items
+            if entry.get("name")
+        }
         workspace_state = {
             "schema_version": SCHEMA_VERSION,
             "project_id": project_id,
@@ -938,6 +953,7 @@ class ProjectStore:
             "settings": workspace_settings,
             "dirs": dirs,
             "items": workspace_items,
+            "annotations": saved_annotations,
             "ui_state": ui_state if isinstance(ui_state, dict) else {},
         }
         progress = {
