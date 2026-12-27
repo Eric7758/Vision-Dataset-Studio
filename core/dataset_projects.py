@@ -92,7 +92,7 @@ def _read_json(path: Path, fallback=None):
 
 def _write_json(path: Path, data) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(f"{path.suffix}.tmp")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     tmp.replace(path)
 
@@ -283,6 +283,58 @@ def _merge_legacy_project_tree(source_root: Path, target_root: Path) -> None:
             _copy_missing_file(source_path, target_path)
 
 
+_VALID_TASK_TYPES: tuple[str, ...] = (
+    "sketch_to_render",
+    "exterior_lora",
+    "interior_cmf",
+    "facelift_edit",
+    "detail_study",
+)
+_VALID_TARGET_MODELS: tuple[str, ...] = (
+    "flux_kontext",
+    "qwen_image_edit",
+    "sdxl_controlnet",
+    "flux_lora",
+    "custom",
+)
+
+
+def _normalize_project_profile(raw: dict | None, existing: dict | None = None) -> dict:
+    base = {
+        "vehicle_code": "",
+        "task_type": "sketch_to_render",
+        "target_model": "flux_kontext",
+        "trigger_word": "",
+        "notes": "",
+    }
+    if isinstance(existing, dict):
+        base["vehicle_code"] = str(existing.get("vehicle_code") or "").strip()[:32]
+        tt = str(existing.get("task_type") or "").strip()
+        if tt in _VALID_TASK_TYPES:
+            base["task_type"] = tt
+        tm = str(existing.get("target_model") or "").strip()
+        if tm in _VALID_TARGET_MODELS:
+            base["target_model"] = tm
+        base["trigger_word"] = str(existing.get("trigger_word") or "").strip()[:64]
+        base["notes"] = str(existing.get("notes") or "").strip()[:500]
+    if isinstance(raw, dict):
+        if "vehicle_code" in raw and raw["vehicle_code"] is not None:
+            base["vehicle_code"] = str(raw["vehicle_code"]).strip()[:32]
+        if "task_type" in raw and raw["task_type"] is not None:
+            tt = str(raw["task_type"]).strip()
+            if tt in _VALID_TASK_TYPES:
+                base["task_type"] = tt
+        if "target_model" in raw and raw["target_model"] is not None:
+            tm = str(raw["target_model"]).strip()
+            if tm in _VALID_TARGET_MODELS:
+                base["target_model"] = tm
+        if "trigger_word" in raw and raw["trigger_word"] is not None:
+            base["trigger_word"] = str(raw["trigger_word"]).strip()[:64]
+        if "notes" in raw and raw["notes"] is not None:
+            base["notes"] = str(raw["notes"]).strip()[:500]
+    return base
+
+
 def _normalize_workspace_payload(project_dir: Path, meta: dict, workspace: dict) -> dict:
     current = dict(workspace) if isinstance(workspace, dict) else {}
     settings = current.get("settings", {}) if isinstance(current.get("settings"), dict) else {}
@@ -290,6 +342,22 @@ def _normalize_workspace_payload(project_dir: Path, meta: dict, workspace: dict)
     current["project_id"] = str(meta.get("id") or current.get("project_id") or project_dir.name)
     current["project_name"] = str(meta.get("name") or current.get("project_name") or project_dir.name)
     current["dirs"] = _workspace_dirs(project_dir, control_count)
+    # Fallback to deterministic state/annotations.json when workspace.json lacks annotations or focal_crop
+    ann_file = project_dir / "state" / "annotations.json"
+    if ann_file.is_file():
+        ann_data = _read_json(ann_file, {})
+        stored_items = ann_data.get("items", {}) if isinstance(ann_data, dict) else {}
+        if isinstance(stored_items, dict) and stored_items:
+            existing_ann = current.get("annotations") if isinstance(current.get("annotations"), dict) else {}
+            merged: dict = dict(existing_ann)
+            for k, val in stored_items.items():
+                if not isinstance(val, dict):
+                    continue
+                if k not in merged or not isinstance(merged[k], dict):
+                    merged[k] = dict(val)
+                elif "focal_crop" not in merged[k] and "focal_crop" in val:
+                    merged[k] = {**merged[k], "focal_crop": val.get("focal_crop")}
+            current["annotations"] = merged
     return current
 
 
@@ -503,7 +571,7 @@ class ProjectStore:
         for path in self._git_changed_paths(project_dir):
             if path.startswith(("assets/", "captions/")):
                 return True
-            if path == "state/labels.json":
+            if path in ("state/labels.json", "state/annotations.json"):
                 return True
         return False
 
@@ -597,6 +665,13 @@ class ProjectStore:
             return set()
         return {str(key).replace("\\", "/") for key in items.keys() if str(key).strip()}
 
+    def _version_annotation_item_keys_at(self, project_dir: Path, commit: str) -> set[str]:
+        anns = self._git_show_json(project_dir, commit, "state/annotations.json")
+        items = anns.get("items", {}) if isinstance(anns, dict) else {}
+        if not isinstance(items, dict):
+            return set()
+        return {str(key).replace("\\", "/") for key in items.keys() if str(key).strip()}
+
     def _version_item_keys_at(self, project_dir: Path, commit: str) -> set[str]:
         if not commit:
             return set()
@@ -609,11 +684,25 @@ class ProjectStore:
             if key:
                 keys.add(key)
         keys.update(self._version_label_item_keys_at(project_dir, commit))
+        keys.update(self._version_annotation_item_keys_at(project_dir, commit))
         return keys
 
     def _version_changed_label_item_keys(self, project_dir: Path, parent: str, commit: str) -> set[str]:
         before = self._git_show_json(project_dir, parent, "state/labels.json").get("items", {})
         after = self._git_show_json(project_dir, commit, "state/labels.json").get("items", {})
+        before_items = before if isinstance(before, dict) else {}
+        after_items = after if isinstance(after, dict) else {}
+        keys: set[str] = set()
+        for key in set(before_items) | set(after_items):
+            if before_items.get(key) != after_items.get(key):
+                normalized = str(key).replace("\\", "/").strip()
+                if normalized:
+                    keys.add(normalized)
+        return keys
+
+    def _version_changed_annotation_item_keys(self, project_dir: Path, parent: str, commit: str) -> set[str]:
+        before = self._git_show_json(project_dir, parent, "state/annotations.json").get("items", {})
+        after = self._git_show_json(project_dir, commit, "state/annotations.json").get("items", {})
         before_items = before if isinstance(before, dict) else {}
         after_items = after if isinstance(after, dict) else {}
         keys: set[str] = set()
@@ -662,8 +751,12 @@ class ProjectStore:
                 paths = paths[-1:]
                 status = "M"
             for rel in paths:
-                if rel.replace("\\", "/") == "state/labels.json":
+                norm_rel = rel.replace("\\", "/")
+                if norm_rel == "state/labels.json":
                     changed_keys.update(self._version_changed_label_item_keys(project_dir, parent, commit))
+                    continue
+                if norm_rel == "state/annotations.json":
+                    changed_keys.update(self._version_changed_annotation_item_keys(project_dir, parent, commit))
                     continue
                 key = self._version_item_key(rel)
                 if key:
@@ -734,6 +827,9 @@ class ProjectStore:
                 _write_json(path / "project.json", meta)
             stat = path.stat()
             git_created_at, git_updated_at, git_created_commit, git_updated_commit = self._project_version_refs(path)
+            raw_thumbs = meta.get("preview_thumbs") if isinstance(meta.get("preview_thumbs"), list) else []
+            if not raw_thumbs and meta.get("thumbnail"):
+                raw_thumbs = [meta["thumbnail"]]
             rows.append(
                 {
                     "id": path.name,
@@ -746,7 +842,10 @@ class ProjectStore:
                     "captioned_count": int(meta.get("captioned_count", 0) or 0),
                     "control_count": int(meta.get("control_count", 1)),
                     "thumbnail": meta.get("thumbnail", ""),
+                    "preview_thumbs": raw_thumbs[:4],
                     "tags": _clean_tags(meta.get("tags", [])),
+                    "profile": _normalize_project_profile(meta.get("profile")),
+                    "stats": meta.get("stats") if isinstance(meta.get("stats"), dict) else {},
                     "path": str(path),
                 }
             )
@@ -783,6 +882,9 @@ class ProjectStore:
         overwrite_id: str = "",
         control_count: int | None = None,
         ui_state: dict | None = None,
+        commit_message: str = "",
+        profile: dict | None = None,
+        tags: list[str] | None = None,
     ) -> dict:
         self.ensure()
         items = workspace.get_export_items()
@@ -820,6 +922,7 @@ class ProjectStore:
         workspace_items: list[dict] = []
         label_items: dict[str, list[str]] = {}
         cover = ""
+        preview_thumbs: list[str] = []
 
         for item in items:
             source_name = str(item.get("name", "item") or "item")
@@ -855,6 +958,10 @@ class ProjectStore:
                         cover = target_rel
                     elif not cover:
                         cover = target_rel
+
+            thumb_rel = item_assets.get("result") or item_assets.get("control1") or ""
+            if thumb_rel and len(preview_thumbs) < 4 and thumb_rel not in preview_thumbs:
+                preview_thumbs.append(thumb_rel)
 
             caption = str(item.get("text", "") or "")
             caption_rel = f"captions/{item_id}.txt"
@@ -892,6 +999,7 @@ class ProjectStore:
                 "status": item.get("status", "pending"),
                 "rating": item.get("rating", 0),
                 "automotive": item.get("automotive", {}),
+                "focal_crop": item.get("focal_crop"),
             }
             workspace_items.append(
                 {
@@ -914,8 +1022,29 @@ class ProjectStore:
                     except OSError:
                         pass
 
+        # Compute automotive health stats & readiness score
+        from core.dataset_audit import build_dataset_audit
+
+        counts = summary.get("counts", {}) if isinstance(summary.get("counts"), dict) else {}
+        try:
+            readiness_score = int(build_dataset_audit(workspace)["summary"].get("readiness_score", 0))
+        except Exception:
+            readiness_score = 0
+        paired_count = sum(1 for entry in workspace_items if entry["roles"].get("result") and entry["roles"].get("control1"))
+        stats = {
+            "approved_count": sum(1 for entry in workspace_items if entry.get("status") == "approved"),
+            "pending_count": sum(1 for entry in workspace_items if entry.get("status") == "pending"),
+            "rejected_count": sum(1 for entry in workspace_items if entry.get("status") == "rejected"),
+            "annotated_count": int(counts.get("annotated", 0) or 0),
+            "paired_count": paired_count,
+            "orphan_controls": int(counts.get("orphan_controls", 0) or 0),
+            "orphan_results": int(counts.get("orphan_results", 0) or 0),
+            "readiness_score": max(0, min(100, readiness_score)),
+        }
+
         now = _now()
         project_name = _clean_name(name or existing_meta.get("name") or project_id)
+        merged_profile = _normalize_project_profile(profile, existing=existing_meta.get("profile"))
         project_meta = {
             "schema_version": SCHEMA_VERSION,
             "id": project_id,
@@ -927,7 +1056,10 @@ class ProjectStore:
             "captioned_count": _captioned_count(workspace_items),
             "control_count": saved_control_count,
             "thumbnail": cover,
-            "tags": _clean_tags(existing_meta.get("tags", [])),
+            "preview_thumbs": preview_thumbs,
+            "tags": _clean_tags(tags if tags is not None else existing_meta.get("tags", [])),
+            "profile": merged_profile,
+            "stats": stats,
         }
         manifest = {"schema_version": SCHEMA_VERSION, "items": manifest_items}
         dirs = {
@@ -942,9 +1074,15 @@ class ProjectStore:
                 "status": entry.get("status", "pending"),
                 "rating": entry.get("rating", 0),
                 "automotive": entry.get("automotive", {}),
+                "focal_crop": entry.get("focal_crop"),
             }
             for entry in workspace_items
             if entry.get("name")
+        }
+        # Deterministic sorted annotations.json (no timestamps => unchanged save remains a clean Git no-op)
+        annotations_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "items": {k: saved_annotations[k] for k in sorted(saved_annotations)},
         }
         workspace_state = {
             "schema_version": SCHEMA_VERSION,
@@ -975,6 +1113,7 @@ class ProjectStore:
         _write_json(paths["workspace"], workspace_state)
         _write_json(paths["state"] / "progress.json", progress)
         _write_json(paths["state"] / "labels.json", labels)
+        _write_json(paths["state"] / "annotations.json", annotations_doc)
         _write_json(paths["state"] / "caption_config.json", workspace_state["ui_state"].get("caption_settings", {}))
         _write_json(paths["state"] / "ui_state.json", workspace_state["ui_state"])
         if staging_dir is not None:
@@ -998,10 +1137,21 @@ class ProjectStore:
                 self._commit_message("提交项目版本", project_name),
                 allow_empty=False,
             )
+            if commit_message and commit_message.strip() and version.get("committed") and version.get("hash"):
+                self.rename_version(project_id, version["hash"], commit_message.strip())
+                version["label"] = commit_message.strip()
         self._refresh_index()
         return {"project": project_meta, "workspace": workspace_state, "version": version}
 
-    def create_project(self, *, name: str, control_count: int | None = None, ui_state: dict | None = None) -> dict:
+    def create_project(
+        self,
+        *,
+        name: str,
+        control_count: int | None = None,
+        ui_state: dict | None = None,
+        profile: dict | None = None,
+        tags: list[str] | None = None,
+    ) -> dict:
         self.ensure()
         project_name = _clean_name(name)
         project_id, project_dir = self._unique_project_dir(project_name)
@@ -1027,7 +1177,19 @@ class ProjectStore:
             "captioned_count": 0,
             "control_count": saved_control_count,
             "thumbnail": "",
-            "tags": [],
+            "preview_thumbs": [],
+            "tags": _clean_tags(tags or []),
+            "profile": _normalize_project_profile(profile),
+            "stats": {
+                "approved_count": 0,
+                "pending_count": 0,
+                "rejected_count": 0,
+                "annotated_count": 0,
+                "paired_count": 0,
+                "orphan_controls": 0,
+                "orphan_results": 0,
+                "readiness_score": 0,
+            },
         }
         workspace_state = {
             "schema_version": SCHEMA_VERSION,
@@ -1036,6 +1198,7 @@ class ProjectStore:
             "settings": {"control_count": saved_control_count},
             "dirs": _workspace_dirs(project_dir, saved_control_count),
             "items": [],
+            "annotations": {},
             "ui_state": ui_state if isinstance(ui_state, dict) else {},
         }
         progress = {
@@ -1048,17 +1211,106 @@ class ProjectStore:
             "schema_version": SCHEMA_VERSION,
             "items": {},
         }
+        annotations_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "items": {},
+        }
 
         _write_json(paths["project"], project_meta)
         _write_json(paths["manifest"], {"schema_version": SCHEMA_VERSION, "items": []})
         _write_json(paths["workspace"], workspace_state)
         _write_json(paths["state"] / "progress.json", progress)
         _write_json(paths["state"] / "labels.json", labels)
+        _write_json(paths["state"] / "annotations.json", annotations_doc)
         _write_json(paths["state"] / "caption_config.json", workspace_state["ui_state"].get("caption_settings", {}))
         _write_json(paths["state"] / "ui_state.json", workspace_state["ui_state"])
         version = self._git_commit(project_dir, self._commit_message("创建项目", project_name))
         self._refresh_index()
         return {"project": project_meta, "workspace": workspace_state, "version": version}
+
+    def update_project_profile(
+        self,
+        project_id: str,
+        profile: dict | None,
+        *,
+        name: str | None = None,
+        tags: list[str] | None = None,
+    ) -> dict:
+        path = self._project_dir(project_id)
+        if not path.is_dir():
+            raise FileNotFoundError(f"Project not found: {project_id}")
+        meta = _read_json(path / "project.json", {})
+        meta["profile"] = _normalize_project_profile(profile, existing=meta.get("profile"))
+        if name is not None and str(name).strip():
+            meta["name"] = _clean_name(name)
+            ws_path = path / "workspace.json"
+            ws_doc = _read_json(ws_path, {})
+            if isinstance(ws_doc, dict):
+                ws_doc["project_name"] = meta["name"]
+                _write_json(ws_path, ws_doc)
+        if tags is not None:
+            meta["tags"] = _clean_tags(tags)
+        _write_json(path / "project.json", meta)
+        self._refresh_index()
+        return meta
+
+    def get_version_diff(self, project_id: str, commit: str) -> dict:
+        with self._git_lock:
+            self.ensure()
+            path = self._project_dir(project_id)
+            if not path.is_dir():
+                raise FileNotFoundError(f"Project not found: {project_id}")
+            meta = _read_json(path / "project.json", {})
+            self._ensure_initial_commit(path, meta.get("name") or project_id)
+            target = self._verify_commit(path, commit)
+            parent = self._commit_first_parent(path, target)
+            result = self._git(path, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", target)
+            before_keys = self._version_item_keys_at(path, parent)
+            after_keys = self._version_item_keys_at(path, target)
+            changed_keys: set[str] = set()
+            ann_changed: set[str] = set()
+            for raw in result.stdout.splitlines():
+                if not raw.strip():
+                    continue
+                parts = raw.split("\t")
+                status = parts[0][:1]
+                paths = parts[1:] if len(parts) > 1 else []
+                if status == "R" and len(paths) >= 2:
+                    paths = paths[-1:]
+                for rel in paths:
+                    norm_rel = rel.replace("\\", "/")
+                    if norm_rel == "state/labels.json":
+                        changed_keys.update(self._version_changed_label_item_keys(path, parent, target))
+                        continue
+                    if norm_rel == "state/annotations.json":
+                        ann_keys = self._version_changed_annotation_item_keys(path, parent, target)
+                        ann_changed.update(ann_keys)
+                        changed_keys.update(ann_keys)
+                        continue
+                    key = self._version_item_key(rel)
+                    if key:
+                        changed_keys.add(key)
+
+            added: list[str] = []
+            modified: list[str] = []
+            deleted: list[str] = []
+            for key in sorted(changed_keys):
+                existed_before = key in before_keys
+                exists_after = key in after_keys
+                if not existed_before and exists_after:
+                    added.append(key)
+                elif existed_before and not exists_after:
+                    deleted.append(key)
+                else:
+                    modified.append(key)
+            return {
+                "commit": target,
+                "parent": parent,
+                "added": added,
+                "modified": modified,
+                "deleted": deleted,
+                "annotation_changed": sorted(ann_changed),
+            }
 
     def rename_project(self, project_id: str, name: str, tags: list[str] | None = None) -> dict:
         path = self._project_dir(project_id)

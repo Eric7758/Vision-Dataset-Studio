@@ -124,3 +124,16 @@ frontend/
   - `POST /item/annotate` 新增 `focal_crop` 与 `focal_crop_set` 字段
 - **新增前端模块**：`components/turntableCompass.js`、`components/opticalCanvas.js`、`views/pairingView.js`、`styles/pairing.css` 以及 `store.js` 轻量级 Undo/Redo 栈。
 
+## 8. v3.0 扩展架构与端点
+
+- **全保真项目版本库 (`core/dataset_projects.py`)**：
+  - `save_project` 将排序确定性（不含时间戳）的 `state/annotations.json` 纳入 Git 提交，保障无变更保存 `committed == False` 与精确的条目变更摘要契约。
+  - 新增 `profile`（`vehicle_code`, `task_type`, `target_model`, `trigger_word`, `notes`）、`preview_thumbs[:4]` 与 `stats`（含 `readiness_score`）。
+  - 新增 `update_project_profile`（原地更新档案/名称/标签，不触发冗余提交）与 `get_version_diff`（返回 `added`/`modified`/`deleted`/`annotation_changed`）。
+  - `server/routers/projects.py` 通过 `_restore_workspace_annotations` 在 `save`、`open` 与 `rollback` 时完整恢复 `status`/`rating`/`automotive`/`focal_crop`。
+- **新增项目端点**：`POST /projects/profile`、`GET /projects/preview?id=...&index=...`、`GET /projects/versions/diff?id=...&commit=...`。
+- **双分支镜像配对与原位校正 (`core/pair_matcher.py` & `core/workspace_batch.py`)**：
+  - 边缘图提升至 `32×20`（`max_shift=3`），并计算 `ImageOps.mirror` 分支指纹；当 `mirror_score > normal_score + 6.0 and mirror_score >= 52.0` 时标记 `flipped=True`。
+  - 修复 Pillow 14 `Image.getdata()` 弃用警告，统一采用 `get_flattened_data()` 回退。
+  - `POST /automotive/pairing/apply` 支持 `flip_horizontal`、`align_shift`、`dx_pct`、`dy_pct`；新增 `POST /automotive/pairing/transform` 原位翻转/平移已配对控制图。
+- **新增前端模块**：`styles/projects.css`、`components/captionLinter.js`、`views/projectsView.js`。

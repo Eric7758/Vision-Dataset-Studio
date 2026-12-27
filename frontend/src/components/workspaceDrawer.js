@@ -1,8 +1,9 @@
 import { apiGet, apiPost, projectThumbUrl } from "../api/client.js";
 import { escapeHtml, state } from "../state/store.js";
 import { icons } from "./icons.js";
-import { openConfirmModal, openModal, openPromptModal } from "./modal.js";
+import { openConfirmModal } from "./modal.js";
 import { toast } from "./toast.js";
+import { openArchiveProjectModal, openVersionTimelineModal } from "../views/projectsView.js";
 
 let browserPath = "";
 let browserParent = "";
@@ -74,7 +75,7 @@ function renderDirsTab(dirs, controlCount, ignoreTokens, excludedCount) {
         <h3>快速开始</h3>
         <button class="btn btn-primary btn-sm" type="button" id="wsLoadDemoBtn">${icons.spark(12)}<span>体验汽车设计示例集</span></button>
       </div>
-      <p class="section-note">内置 7 对 1280×720 汽车设计草图与影棚效果图（含油泥模型、内饰座舱、灯组特写与近似重复图），用于即时体验卷帘对比与 dHash 去重。</p>
+      <p class="section-note">内置 13 项 1280×720 汽车设计示例（含 7 对已对齐草图/效果图 + 3 组命名无关的孤儿待配对，其中 1 组为水平镜像草图），用于即时体验跨模态自动配对、光学叠影与 dHash 去重。</p>
     </div>
 
     <div class="drawer-section">
@@ -188,6 +189,8 @@ function bindDirsEvents(host, actions, close) {
       state.workspace = data.workspace;
       state.activeProjectId = "";
       state.activeProjectName = "";
+      state.activeProjectProfile = null;
+      state.projectDirty = false;
       await actions.refreshItems();
       toast(`已加载工作区，共 ${data.workspace.counts.all} 项`, "ok");
       close();
@@ -272,11 +275,14 @@ function renderProjectsTab() {
       <div class="drawer-section-head">
         <h3>当前工作区快照</h3>
         <div class="form-row">
-          <button class="btn btn-primary btn-sm" type="button" id="wsSaveProjectBtn">${state.activeProjectId ? "提交新版本" : "保存为项目"}</button>
-          <button class="btn btn-sm" type="button" id="wsRefreshProjectsBtn">${icons.refresh(12)}</button>
+          <button class="btn btn-primary btn-sm" type="button" id="wsSaveProjectBtn">${state.activeProjectId ? "提交新版本" : "归档为项目"}</button>
+          <button class="btn btn-sm" type="button" id="wsRefreshProjectsBtn" title="刷新">${icons.refresh(12)}</button>
         </div>
       </div>
-      <p class="section-note">项目以独立快照形式保存在本地，包含全部图像副本、Caption 文本与汽车设计结构化标注，支持版本回滚。</p>
+      <p class="section-note">项目以独立快照形式保存在本地，包含图像副本、Caption 文本、汽车结构化属性及非破坏性裁切框（<code>state/annotations.json</code>），支持 Git 版本对比与回滚。</p>
+      <button class="btn btn-sm" type="button" id="wsOpenHubBtn" style="width:100%;justify-content:center;margin-top:6px">
+        ${icons.briefcase(12)}<span>打开完整项目中心 (H)</span>
+      </button>
     </div>
 
     <div class="drawer-section">
@@ -290,7 +296,7 @@ function renderProjectsTab() {
             </div>
             <div class="project-actions">
               <button class="btn btn-sm" type="button" data-open-pid="${escapeHtml(p.id)}">打开</button>
-              <button class="icon-btn" type="button" data-ver-pid="${escapeHtml(p.id)}" title="版本历史">${icons.layers(13)}</button>
+              <button class="icon-btn" type="button" data-ver-pid="${escapeHtml(p.id)}" title="Git 版本时间线">${icons.gitBranch(13)}</button>
               <button class="icon-btn danger" type="button" data-del-pid="${escapeHtml(p.id)}" title="移入回收站">${icons.trash(13)}</button>
             </div>
           </div>
@@ -301,27 +307,16 @@ function renderProjectsTab() {
 }
 
 function bindProjectsEvents(host, actions, close) {
-  host.querySelector("#wsSaveProjectBtn")?.addEventListener("click", async () => {
-    const defaultName = state.activeProjectName || "汽车设计数据集";
-    const name = state.activeProjectId
-      ? state.activeProjectName
-      : await openPromptModal({ title: "保存为新项目", placeholder: "输入项目名称", defaultValue: defaultName });
-    if (!name) return;
-    try {
-      const data = await apiPost("/projects/save", {
-        name,
-        overwrite_id: state.activeProjectId || "",
-        control_count: state.workspace?.settings?.control_count ?? 1,
-      });
-      state.activeProjectId = data.project?.id || "";
-      state.activeProjectName = data.project?.name || name;
-      state.workspace = data.workspace || state.workspace;
-      await actions.refreshProjects();
-      toast(state.activeProjectId ? `已保存项目版本：${state.activeProjectName}` : "保存成功", "ok");
-      renderWorkspaceDrawer(actions);
-    } catch (err) {
-      toast(err.message, "error");
-    }
+  host.querySelector("#wsOpenHubBtn")?.addEventListener("click", () => {
+    close();
+    actions.setMode("projects");
+  });
+
+  host.querySelector("#wsSaveProjectBtn")?.addEventListener("click", () => {
+    openArchiveProjectModal(actions, {
+      overwrite: Boolean(state.activeProjectId),
+      onDone: () => renderWorkspaceDrawer(actions),
+    });
   });
 
   host.querySelector("#wsRefreshProjectsBtn")?.addEventListener("click", async () => {
@@ -331,65 +326,15 @@ function bindProjectsEvents(host, actions, close) {
 
   host.querySelectorAll("[data-open-pid]").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      try {
-        const data = await apiPost("/projects/open", { id: btn.dataset.openPid });
-        state.activeProjectId = data.project?.id || "";
-        state.activeProjectName = data.project?.name || "";
-        state.workspace = data.workspace;
-        await actions.refreshItems();
-        toast(`已打开项目：${state.activeProjectName}`, "ok");
-        close();
-      } catch (err) {
-        toast(err.message, "error");
-      }
+      await actions.openProject(btn.dataset.openPid);
+      close();
     });
   });
 
   host.querySelectorAll("[data-ver-pid]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      try {
-        const pid = btn.dataset.verPid;
-        const data = await apiGet("/projects/versions", { id: pid });
-        const versions = data.versions || [];
-        openModal({
-          title: "项目版本历史",
-          wide: true,
-          showCancel: false,
-          bodyHtml: versions.length ? `
-            <div class="project-list">
-              ${versions.map((v) => `
-                <div class="project-row" style="grid-template-columns:minmax(0,1fr) auto">
-                  <div class="project-meta">
-                    <div class="project-name">${escapeHtml(v.label || v.message || v.commit?.slice(0, 7))}</div>
-                    <div class="project-sub">${escapeHtml(v.commit?.slice(0, 8) || "")} · ${escapeHtml(v.date || "")}</div>
-                  </div>
-                  <div class="project-actions">
-                    <button class="btn btn-sm" type="button" data-rollback="${escapeHtml(v.commit)}">回滚到此版本</button>
-                  </div>
-                </div>
-              `).join("")}
-            </div>
-          ` : `<p class="section-note">暂无版本记录</p>`,
-          onMount: (el, closeModal) => {
-            el.querySelectorAll("[data-rollback]").forEach((rb) => {
-              rb.addEventListener("click", async () => {
-                try {
-                  const res = await apiPost("/projects/versions/rollback", { id: pid, commit: rb.dataset.rollback });
-                  state.workspace = res.workspace || state.workspace;
-                  await actions.refreshItems();
-                  toast("已回滚到选定版本", "ok");
-                  closeModal();
-                  close();
-                } catch (err) {
-                  toast(err.message, "error");
-                }
-              });
-            });
-          },
-        });
-      } catch (err) {
-        toast(err.message, "error");
-      }
+    btn.addEventListener("click", () => {
+      const proj = state.projects.find((x) => x.id === btn.dataset.verPid) || btn.dataset.verPid;
+      openVersionTimelineModal(proj, actions, { onCloseDrawer: close });
     });
   });
 
@@ -402,10 +347,13 @@ function bindProjectsEvents(host, actions, close) {
         if (state.activeProjectId === btn.dataset.delPid) {
           state.activeProjectId = "";
           state.activeProjectName = "";
+          state.activeProjectProfile = null;
+          state.projectDirty = false;
         }
         await actions.refreshProjects();
         toast("已移入回收站", "ok");
         renderWorkspaceDrawer(actions);
+        actions.refreshTopbar();
       } catch (err) {
         toast(err.message, "error");
       }

@@ -7,10 +7,11 @@ import { renderAiDrawer } from "./src/components/aiDrawer.js";
 import { openShortcutsModal, renderCommandPalette } from "./src/components/commandPalette.js";
 import { toast } from "./src/components/toast.js";
 import { renderGalleryView } from "./src/views/galleryView.js";
-import { refreshPairingData, renderPairingView } from "./src/views/pairingView.js";
+import { cleanupPairingEffects, confirmActivePairing, refreshPairingData, renderPairingView, stepPairingSelection } from "./src/views/pairingView.js";
 import { cleanupOpticalEffects, flushCaptionSave, renderWorkbenchView, updateCanvasStageOnly } from "./src/views/workbenchView.js";
 import { renderAuditView } from "./src/views/auditView.js";
 import { renderPipelineView } from "./src/views/pipelineView.js";
+import { openArchiveProjectModal, renderProjectsView } from "./src/views/projectsView.js";
 
 let fallbackPollTimer = 0;
 let lastExportDoneSig = "";
@@ -23,7 +24,8 @@ function mainHost() {
 function renderActiveView() {
   const host = mainHost();
   if (!host) return;
-  if (state.mode === "gallery") renderGalleryView(host, actions);
+  if (state.mode === "projects") renderProjectsView(host, actions);
+  else if (state.mode === "gallery") renderGalleryView(host, actions);
   else if (state.mode === "pairing") renderPairingView(host, actions);
   else if (state.mode === "workbench") renderWorkbenchView(host, actions);
   else if (state.mode === "audit") renderAuditView(host, actions);
@@ -160,12 +162,18 @@ const actions = {
   },
 
   async setMode(nextMode) {
-    if (!["gallery", "pairing", "workbench", "audit", "pipeline"].includes(nextMode)) return;
+    if (!["projects", "gallery", "pairing", "workbench", "audit", "pipeline"].includes(nextMode)) return;
     if (state.mode === "workbench" && nextMode !== "workbench") {
       await flushCaptionSave();
       cleanupOpticalEffects();
     }
+    if (state.mode === "pairing" && nextMode !== "pairing") {
+      cleanupPairingEffects();
+    }
     state.mode = nextMode;
+    if (nextMode === "projects") {
+      await actions.refreshProjects();
+    }
     if (nextMode === "workbench" && !state.currentItem && state.items.length) {
       await actions.selectItem(state.currentName || state.items[0].name, { skipRender: true });
     }
@@ -179,6 +187,87 @@ const actions = {
       await actions.refreshAudit(false);
     }
     renderActiveView();
+  },
+
+  async openProject(pid) {
+    if (!pid) return;
+    try {
+      const data = await apiPost("/projects/open", { id: pid });
+      state.activeProjectId = data.project?.id || pid;
+      state.activeProjectName = data.project?.name || "";
+      state.activeProjectProfile = data.project?.profile || null;
+      state.projectDirty = false;
+      state.workspace = data.workspace;
+      state.pairing.loaded = false;
+      state.pairing.suggest = null;
+      state.pairing.audit = null;
+      state.pairing.selectedKey = "";
+      state.audit = null;
+      state.duplicates = null;
+      state.undoStack = [];
+      state.redoStack = [];
+      state.imageVersion += 1;
+      if (state.mode === "projects") state.mode = "gallery";
+      await actions.refreshItems();
+      toast(`已打开项目：${state.activeProjectName}`, "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    }
+  },
+
+  async commitProjectVersion() {
+    await flushCaptionSave();
+    openArchiveProjectModal(actions, { overwrite: Boolean(state.activeProjectId) });
+  },
+
+  copyCurrentAutomotive() {
+    const item = state.currentItem;
+    if (!item?.automotive) {
+      toast("当前条目暂无可复制的属性", "info", 1200);
+      return;
+    }
+    state.copiedAutomotive = structuredClone(item.automotive);
+    toast("已复制汽车设计属性", "ok", 1200);
+    if (state.mode === "workbench") renderWorkbenchView(mainHost(), actions);
+  },
+
+  async pasteAutomotiveToCurrent() {
+    if (!state.copiedAutomotive || !state.currentName) {
+      toast("剪贴板中暂无已复制的汽车属性", "info", 1200);
+      return;
+    }
+    await actions.updateItemAnnotation(
+      state.currentName,
+      { automotive: structuredClone(state.copiedAutomotive) },
+      { undoLabel: "粘贴汽车属性" }
+    );
+    toast("已粘贴汽车设计属性", "ok", 1200);
+  },
+
+  async inheritPrevAutomotive() {
+    if (!state.currentName || !state.items.length) return;
+    const idx = state.items.findIndex((x) => x.name === state.currentName);
+    if (idx <= 0) {
+      toast("当前已是第一张，无上一张可沿用", "info", 1200);
+      return;
+    }
+    const prev = state.items[idx - 1];
+    const pa = prev?.automotive || {};
+    const patch = {
+      domain: pa.domain || "",
+      stage: pa.stage || "",
+      body_type: pa.body_type || "",
+      lighting: pa.lighting || "",
+      style_tags: Array.isArray(pa.style_tags) ? [...pa.style_tags] : [],
+      cmf_features: Array.isArray(pa.cmf_features) ? [...pa.cmf_features] : [],
+      notes: pa.notes || "",
+    };
+    await actions.updateItemAnnotation(
+      state.currentName,
+      { automotive: patch },
+      { undoLabel: "沿用上一张非视角属性" }
+    );
+    toast(`已沿用「${prev.name.split("/").pop()}」的非视角属性`, "ok", 1400);
   },
 
   async refreshItems() {
@@ -209,6 +298,8 @@ const actions = {
       }
       if (state.mode === "workbench" && state.currentName) {
         await actions.selectItem(state.currentName, { force: true, skipRender: true });
+      } else {
+        state.currentItem = null;
       }
       renderActiveView();
     } catch (err) {
@@ -258,7 +349,25 @@ const actions = {
   },
 
   async setItemStatus(name, status) {
+    const curIdx = state.items.findIndex((x) => x.name === name);
     await actions.updateItemAnnotation(name, { status });
+    if (state.mode === "workbench" && state.autoAdvance && (status === "approved" || status === "rejected") && state.items.length > 1) {
+      let nextTarget = null;
+      for (let i = curIdx + 1; i < state.items.length; i++) {
+        if ((state.items[i].status || "pending") === "pending") {
+          nextTarget = state.items[i];
+          break;
+        }
+      }
+      if (!nextTarget) {
+        nextTarget = state.items.find((x) => x.name !== name && (x.status || "pending") === "pending") || null;
+      }
+      if (nextTarget) {
+        await actions.selectItem(nextTarget.name);
+      } else {
+        await actions.stepItem(1);
+      }
+    }
   },
 
   async updateItemAnnotation(name, patch, { silentRerender = false, recordUndo = true, undoLabel = "" } = {}) {
@@ -274,6 +383,7 @@ const actions = {
     try {
       const res = await apiPost("/automotive/item/annotate", { name, ...patch });
       if (state.workspace && res.workspace) state.workspace = res.workspace;
+      if (state.activeProjectId) state.projectDirty = true;
       const row = state.items.find((x) => x.name === name);
       if (row) {
         row.status = res.item.status;
@@ -311,7 +421,10 @@ const actions = {
         });
       }
       if (!silentRerender) renderActiveView();
-      else renderStatusbar();
+      else {
+        renderTopbar(actions);
+        renderStatusbar();
+      }
     } catch (err) {
       toast(err.message, "error");
     }
@@ -344,6 +457,8 @@ const actions = {
       state.workspace = data.workspace;
       state.activeProjectId = "";
       state.activeProjectName = "Automotive Demo";
+      state.activeProjectProfile = null;
+      state.projectDirty = false;
       state.duplicates = null;
       state.audit = null;
       state.pairing.loaded = false;
@@ -604,6 +719,11 @@ function bindGlobalShortcuts() {
       actions.openAiDrawer();
       return;
     }
+    if (mod && e.shiftKey && key === "s") {
+      e.preventDefault();
+      actions.commitProjectVersion();
+      return;
+    }
     if (mod && key === "s") {
       e.preventDefault();
       const ok = await flushCaptionSave();
@@ -641,7 +761,17 @@ function bindGlobalShortcuts() {
       return;
     }
 
-    if (mod) return;
+    if (e.altKey && !mod && key === "v" && state.mode === "workbench") {
+      e.preventDefault();
+      actions.inheritPrevAutomotive();
+      return;
+    }
+    if (!mod && !e.altKey && e.shiftKey && state.mode === "workbench") {
+      if (key === "c") { e.preventDefault(); actions.copyCurrentAutomotive(); return; }
+      if (key === "v") { e.preventDefault(); actions.pasteAutomotiveToCurrent(); return; }
+    }
+
+    if (mod || e.altKey) return;
 
     if (e.key === "?") {
       e.preventDefault();
@@ -657,39 +787,48 @@ function bindGlobalShortcuts() {
       return;
     }
 
-    if (key === "g") { actions.setMode("gallery"); return; }
-    if (key === "m") { actions.setMode("pairing"); return; }
-    if (key === "d") { actions.setMode("workbench"); return; }
-    if (key === "a") { actions.setMode("audit"); return; }
-    if (key === "e") { actions.setMode("pipeline"); return; }
-
-    if (state.mode === "workbench") {
-      if (key === "o") { actions.toggleOptical("overlay"); return; }
-      if (key === "z") { actions.toggleOptical("zebra"); return; }
-      if (key === "l") { actions.toggleOptical("loupe"); return; }
-      if (key === "r") { actions.toggleOptical("guides"); return; }
-      if (key === "c") { actions.toggleOptical("cropMode"); return; }
+    if (state.mode === "pairing") {
+      if (e.key === "ArrowUp") { e.preventDefault(); stepPairingSelection(-1, mainHost(), actions); return; }
+      if (e.key === "ArrowDown") { e.preventDefault(); stepPairingSelection(1, mainHost(), actions); return; }
+      if (e.key === "Enter") { e.preventDefault(); confirmActivePairing(); return; }
     }
 
-    if (e.key === "ArrowLeft" || key === "k") {
-      if (state.mode === "workbench") actions.stepItem(-1);
-      return;
-    }
-    if (e.key === "ArrowRight" || key === "j") {
-      if (state.mode === "workbench") actions.stepItem(1);
-      return;
-    }
-    if (key === "p" && state.currentName) {
-      actions.setItemStatus(state.currentName, "approved");
-      return;
-    }
-    if (key === "x" && state.currentName) {
-      actions.setItemStatus(state.currentName, "rejected");
-      return;
-    }
-    if (key === "u" && state.currentName) {
-      actions.setItemStatus(state.currentName, "pending");
-      return;
+    if (!e.shiftKey) {
+      if (key === "h") { actions.setMode("projects"); return; }
+      if (key === "g") { actions.setMode("gallery"); return; }
+      if (key === "m") { actions.setMode("pairing"); return; }
+      if (key === "d") { actions.setMode("workbench"); return; }
+      if (key === "a") { actions.setMode("audit"); return; }
+      if (key === "e") { actions.setMode("pipeline"); return; }
+
+      if (state.mode === "workbench") {
+        if (key === "o") { actions.toggleOptical("overlay"); return; }
+        if (key === "z") { actions.toggleOptical("zebra"); return; }
+        if (key === "l") { actions.toggleOptical("loupe"); return; }
+        if (key === "r") { actions.toggleOptical("guides"); return; }
+        if (key === "c") { actions.toggleOptical("cropMode"); return; }
+      }
+
+      if (e.key === "ArrowLeft" || key === "k") {
+        if (state.mode === "workbench") actions.stepItem(-1);
+        return;
+      }
+      if (e.key === "ArrowRight" || key === "j") {
+        if (state.mode === "workbench") actions.stepItem(1);
+        return;
+      }
+      if (key === "p" && state.currentName) {
+        actions.setItemStatus(state.currentName, "approved");
+        return;
+      }
+      if (key === "x" && state.currentName) {
+        actions.setItemStatus(state.currentName, "rejected");
+        return;
+      }
+      if (key === "u" && state.currentName) {
+        actions.setItemStatus(state.currentName, "pending");
+        return;
+      }
     }
     if (["1", "2", "3", "4", "5"].includes(e.key) && state.currentName && state.mode === "workbench") {
       actions.updateItemAnnotation(state.currentName, { rating: Number(e.key) });

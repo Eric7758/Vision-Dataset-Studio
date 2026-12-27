@@ -719,9 +719,45 @@ class DatasetWorkspace:
         with self._lock:
             return self._batch.restore_excluded(names)
 
-    def link_control_to_result(self, control_name: str, result_name: str, *, role: str = "control1") -> dict:
+    def link_control_to_result(
+        self,
+        control_name: str,
+        result_name: str,
+        *,
+        role: str = "control1",
+        flip_horizontal: bool = False,
+        align_shift: bool = False,
+        dx_pct: float = 0.0,
+        dy_pct: float = 0.0,
+    ) -> dict:
         with self._lock:
-            return self._batch.link_control_to_result(control_name, result_name, role=role)
+            return self._batch.link_control_to_result(
+                control_name,
+                result_name,
+                role=role,
+                flip_horizontal=flip_horizontal,
+                align_shift=align_shift,
+                dx_pct=dx_pct,
+                dy_pct=dy_pct,
+            )
+
+    def transform_control_image(
+        self,
+        name: str,
+        *,
+        role: str = "control1",
+        flip_horizontal: bool = False,
+        dx_pct: float = 0.0,
+        dy_pct: float = 0.0,
+    ) -> dict:
+        with self._lock:
+            return self._batch.transform_control_image(
+                name,
+                role=role,
+                flip_horizontal=flip_horizontal,
+                dx_pct=dx_pct,
+                dy_pct=dy_pct,
+            )
 
     def unlink_control_role(self, name: str, *, role: str = "control1") -> dict:
         with self._lock:

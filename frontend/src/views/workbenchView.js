@@ -18,11 +18,41 @@ import {
   renderSobelContourCanvas,
   renderZebraCanvas,
 } from "../components/opticalCanvas.js";
+import { analyzeCaptionSync, classifyPhrase } from "../components/captionLinter.js";
+
+const BUILTIN_AUTO_PRESETS = [
+  {
+    id: "builtin_ext_sketch",
+    label: "外饰概念草图",
+    desc: "外饰 · 草图 · 棚拍柔光",
+    automotive: { domain: "exterior", stage: "sketch", lighting: "studio_soft", style_tags: ["minimalist"] },
+  },
+  {
+    id: "builtin_ext_studio",
+    label: "影棚定稿效果图",
+    desc: "外饰 · 效果图 · 轮廓硬光",
+    automotive: { domain: "exterior", stage: "render", lighting: "studio_rim", style_tags: ["aerodynamic"], cmf_features: ["metallic_paint"] },
+  },
+  {
+    id: "builtin_int_cmf",
+    label: "内饰 CMF 座舱",
+    desc: "内饰 · 效果图 · 棚拍柔光",
+    automotive: { domain: "interior", stage: "render", viewpoint: "cockpit", lighting: "studio_soft", cmf_features: ["nappa_leather", "ambient_light"] },
+  },
+  {
+    id: "builtin_detail_wheel",
+    label: "灯组/轮毂特写",
+    desc: "细节 · 效果图 · 轮廓硬光",
+    automotive: { domain: "detail", stage: "render", viewpoint: "headlamp", lighting: "studio_rim", cmf_features: ["lightbar"] },
+  },
+];
 
 let saveTimer = 0;
 let activeLoupeCleanup = null;
 let activeCropController = null;
 let telemetryListenerBound = false;
+let currentLinterIssues = [];
+let latestActions = null;
 
 export function cleanupOpticalEffects() {
   if (activeLoupeCleanup) {
@@ -274,11 +304,15 @@ function renderInspector(item) {
     </section>
 
     <section class="insp-section">
-      <div class="insp-head">
+      <div class="insp-head" style="flex-wrap:wrap;gap:4px">
         <span class="insp-title">汽车设计属性</span>
-        <div class="form-row" style="gap:4px">
-          <button class="btn btn-sm" type="button" id="wbInferBtn" title="本地规则推测">推测</button>
-          <button class="btn btn-sm" type="button" id="wbAiExtractBtn" title="调用当前 AI 后端识别 JSON 属性">${icons.spark(11)}<span>AI 识别</span></button>
+        <div class="form-row" style="gap:3px;flex-wrap:wrap">
+          <button class="btn btn-sm" type="button" id="wbInheritBtn" style="height:22px;padding:0 6px;font-size:10px" title="沿用上一张的非视角属性 (Alt+V)">沿用上张</button>
+          <button class="btn btn-sm" type="button" id="wbCopyAttrBtn" style="height:22px;padding:0 6px;font-size:10px" title="复制属性 (⇧C)">${icons.copy(10)}</button>
+          <button class="btn btn-sm" type="button" id="wbPasteAttrBtn" style="height:22px;padding:0 6px;font-size:10px" title="粘贴属性 (⇧V)" ${state.copiedAutomotive ? "" : "disabled"}>${icons.clipboard(10)}</button>
+          <button class="btn btn-sm" type="button" id="wbPresetBtn" style="height:22px;padding:0 6px;font-size:10px" title="汽车属性预设方案">预设</button>
+          <button class="btn btn-sm" type="button" id="wbInferBtn" style="height:22px;padding:0 6px;font-size:10px" title="本地规则推测">推测</button>
+          <button class="btn btn-sm" type="button" id="wbAiExtractBtn" style="height:22px;padding:0 6px;font-size:10px" title="调用当前 AI 后端识别 JSON 属性">${icons.spark(10)}<span>AI</span></button>
         </div>
       </div>
 
@@ -357,13 +391,10 @@ function renderInspector(item) {
         <span class="save-indicator ${state.saveState}" id="wbSaveState">${saveLabelMap[state.saveState] || ""}</span>
       </div>
 
+      <div id="wbCaptionQualityHost">${renderCaptionQualityHtml(state.captionDraft, auto)}</div>
+
       <div class="phrase-chips" id="wbPhraseChips">
-        ${segments.map((seg, i) => `
-          <span class="phrase-chip" title="${escapeHtml(seg)}">
-            <span>${escapeHtml(seg)}</span>
-            <button type="button" data-del-seg="${i}" aria-label="移除片段">×</button>
-          </span>
-        `).join("")}
+        ${renderSemanticPhraseChipsHtml(segments)}
       </div>
 
       ${state.translatedText ? `<div class="translated-preview" id="wbTranslatedBox">${escapeHtml(state.translatedText)}</div>` : ""}
@@ -379,6 +410,55 @@ function renderInspector(item) {
       </div>
     </section>
   `;
+}
+
+function renderCaptionQualityHtml(text, auto) {
+  const trigger = state.activeProjectProfile?.trigger_word || "";
+  const report = analyzeCaptionSync(text, auto || {}, state.taxonomy, trigger);
+  currentLinterIssues = report.issues || [];
+  const pct = Math.min(100, Math.round((report.clipTokens / 77) * 100));
+  const statusColor = report.budgetState === "over"
+    ? "var(--status-rejected)"
+    : (report.budgetState === "warn" ? "var(--status-pending)" : "var(--status-approved)");
+
+  return `
+    <div class="token-meter" title="CLIP 77-Token 预算估算（超出部分在 SDXL/部分管线会被截断）">
+      <div class="token-meter-head">
+        <span>CLIP ~<strong style="color:${statusColor}">${report.clipTokens}</strong>/77 tokens</span>
+        <span>${report.budgetState === "over" ? "超出预算" : (report.budgetState === "warn" ? "接近上限" : "健康")}</span>
+      </div>
+      <div class="token-meter-track">
+        <div class="token-meter-fill ${report.budgetState}" style="width:${pct}%"></div>
+      </div>
+    </div>
+    ${currentLinterIssues.length ? `
+      <div class="linter-list">
+        ${currentLinterIssues.map((iss, idx) => `
+          <div class="linter-item ${iss.severity === "err" ? "err" : (iss.severity === "warn" ? "warn" : "")}">
+            <span class="linter-item-msg">${escapeHtml(iss.message)}</span>
+            ${iss.apply && iss.fixLabel ? `<button class="btn btn-sm" type="button" data-lint-fix="${idx}" style="height:20px;padding:0 6px;font-size:10px;flex-shrink:0">${escapeHtml(iss.fixLabel)}</button>` : ""}
+          </div>
+        `).join("")}
+      </div>
+    ` : (String(text || "").trim() ? `
+      <div style="display:inline-flex;align-items:center;gap:4px;font-size:10.5px;color:var(--status-approved)">
+        ${icons.sparkCheck(12)}<span>Caption 与汽车结构化属性一致</span>
+      </div>
+    ` : "")}
+  `;
+}
+
+function renderSemanticPhraseChipsHtml(segments) {
+  const trigger = state.activeProjectProfile?.trigger_word || "";
+  return segments.map((seg, i) => {
+    const cat = classifyPhrase(seg, state.taxonomy, trigger);
+    return `
+      <span class="phrase-chip cat-${escapeHtml(cat)}" title="点击文字置顶为权重第 1 位 · 类别：${cat}">
+        <span class="phrase-chip-text" data-promote-seg="${i}">${escapeHtml(seg)}</span>
+        <button type="button" data-del-seg="${i}" aria-label="移除片段">×</button>
+      </span>
+    `;
+  }).join("");
 }
 
 function appendPhraseToCaption(phrase, actions, label = "追加短语") {
@@ -438,6 +518,7 @@ function bindTelemetrySwatches(container, actions) {
 }
 
 export function renderWorkbenchView(host, actions) {
+  latestActions = actions;
   cleanupOpticalEffects();
 
   if (!telemetryListenerBound) {
@@ -469,18 +550,43 @@ export function renderWorkbenchView(host, actions) {
   }
 
   const item = state.currentItem;
-  const idx = state.items.findIndex((x) => x.name === state.currentName);
   const resMismatch = Boolean(item?.flags?.resolution_mismatch);
+
+  // Filmstrip filter & triage progress bar
+  const totalCount = state.items.length;
+  const approvedCount = state.items.filter((x) => x.status === "approved").length;
+  const rejectedCount = state.items.filter((x) => x.status === "rejected").length;
+  const pendingCount = Math.max(0, totalCount - approvedCount - rejectedCount);
+  const pApp = totalCount ? (approvedCount / totalCount) * 100 : 0;
+  const pPend = totalCount ? (pendingCount / totalCount) * 100 : 0;
+  const pRej = totalCount ? (rejectedCount / totalCount) * 100 : 0;
+
+  const visibleFilmItems = state.items.filter((it) => {
+    if (state.filmFilter === "pending") return (it.status || "pending") === "pending";
+    if (state.filmFilter === "no_txt") return !it.exists?.txt;
+    return true;
+  });
+  const idx = state.items.findIndex((x) => x.name === state.currentName);
 
   host.innerHTML = `
     <div class="workbench-layout">
       <aside class="filmstrip-rail ${state.filmCollapsed ? "collapsed" : ""}" aria-label="胶片队列">
         <div class="rail-head">
-          <span class="mono">${idx >= 0 ? `${idx + 1} / ${state.items.length}` : state.items.length}</span>
+          <span class="mono">${idx >= 0 ? `${idx + 1} / ${totalCount}` : totalCount}</span>
           <button class="icon-btn" type="button" id="wbCollapseFilm" style="width:22px;height:22px" title="折叠胶片栏 ([)">${icons.panelLeft(13)}</button>
         </div>
+        <div class="film-progress-track" title="通过 ${approvedCount} · 待审 ${pendingCount} · 剔除 ${rejectedCount}">
+          <span class="film-prog-seg approved" style="width:${pApp.toFixed(1)}%"></span>
+          <span class="film-prog-seg pending" style="width:${pPend.toFixed(1)}%"></span>
+          <span class="film-prog-seg rejected" style="width:${pRej.toFixed(1)}%"></span>
+        </div>
+        <div class="film-filter-row" id="wbFilmFilterRow">
+          <button class="film-filter-btn ${state.filmFilter === "all" ? "active" : ""}" type="button" data-ff="all">全部</button>
+          <button class="film-filter-btn ${state.filmFilter === "pending" ? "active" : ""}" type="button" data-ff="pending">未审</button>
+          <button class="film-filter-btn ${state.filmFilter === "no_txt" ? "active" : ""}" type="button" data-ff="no_txt">缺标</button>
+        </div>
         <div class="filmstrip-list" id="wbFilmList">
-          ${state.items.map((it) => {
+          ${visibleFilmItems.length ? visibleFilmItems.map((it) => {
             const role = it.exists?.result ? "result" : "control1";
             const shortName = it.name.split("/").pop();
             return `
@@ -495,7 +601,7 @@ export function renderWorkbenchView(host, actions) {
                 </div>
               </button>
             `;
-          }).join("")}
+          }).join("") : `<div style="padding:18px 8px;text-align:center;color:var(--text-muted);font-size:11px">当前筛选下无条目</div>`}
         </div>
       </aside>
 
@@ -504,7 +610,7 @@ export function renderWorkbenchView(host, actions) {
           <div class="canvas-toolbar-left">
             ${state.filmCollapsed ? `<button class="icon-btn" type="button" id="wbExpandFilm" title="展开胶片栏 ([)">${icons.panelLeft(13)}</button>` : ""}
             <button class="icon-btn" type="button" id="wbPrevBtn" title="上一张 (← / K)" ${idx <= 0 ? "disabled" : ""}>${icons.chevronLeft(14)}</button>
-            <button class="icon-btn" type="button" id="wbNextBtn" title="下一张 (→ / J)" ${idx < 0 || idx >= state.items.length - 1 ? "disabled" : ""}>${icons.chevronRight(14)}</button>
+            <button class="icon-btn" type="button" id="wbNextBtn" title="下一张 (→ / J)" ${idx < 0 || idx >= totalCount - 1 ? "disabled" : ""}>${icons.chevronRight(14)}</button>
             ${item ? `
               <button class="canvas-filename" type="button" id="wbRenameBtn" title="点击重命名">${escapeHtml(item.name)}</button>
               <span class="canvas-res">${escapeHtml(formatRes(item.resolution?.result))}</span>
@@ -513,6 +619,9 @@ export function renderWorkbenchView(host, actions) {
           </div>
 
           <div class="canvas-toolbar-right">
+            <button class="opt-btn ${state.autoAdvance ? "active" : ""}" type="button" id="wbAutoAdvanceBtn" title="评审通过 (P) 或剔除 (X) 后自动跳至下一张待审条目">
+              ${icons.fastForward(11)}<span>自动下张</span>
+            </button>
             <div class="segmented" id="wbViewModeSeg">
               <button type="button" data-vm="single" class="${state.viewMode === "single" ? "active" : ""}">单图</button>
               <button type="button" data-vm="curtain" class="${state.viewMode === "curtain" ? "active" : ""}" title="草图与效果图卷帘对比">卷帘</button>
@@ -688,29 +797,57 @@ function updateSaveIndicator(status) {
   el.textContent = map[status] || "";
 }
 
+function bindQualityAndChips(actions) {
+  const qualHost = document.querySelector("#wbCaptionQualityHost");
+  qualHost?.querySelectorAll("[data-lint-fix]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const iss = currentLinterIssues[Number(btn.dataset.lintFix)];
+      if (!iss || typeof iss.apply !== "function") return;
+      const prev = state.captionDraft || "";
+      const next = iss.apply(prev);
+      applyCaptionChange(next, prev, actions, iss.fixLabel || "修正 Caption");
+      toast("已应用修正", "ok", 1200);
+    });
+  });
+
+  const wrap = document.querySelector("#wbPhraseChips");
+  wrap?.querySelectorAll("[data-promote-seg]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const idx = Number(el.dataset.promoteSeg);
+      if (idx <= 0) return;
+      const prev = state.captionDraft || "";
+      const segments = prev.split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+      if (idx >= segments.length) return;
+      const [picked] = segments.splice(idx, 1);
+      const next = [picked, ...segments].join(", ");
+      applyCaptionChange(next, prev, actions, "置顶短语");
+      toast("已置顶短语权重", "ok", 1200);
+    });
+  });
+
+  wrap?.querySelectorAll("[data-del-seg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const prev = state.captionDraft || "";
+      const segments = prev.split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
+      const next = segments.filter((_, i) => i !== Number(btn.dataset.delSeg)).join(", ");
+      applyCaptionChange(next, prev, actions, "移除短语");
+    });
+  });
+}
+
 function refreshPhraseChipsOnly(text) {
   const wrap = document.querySelector("#wbPhraseChips");
   const wc = document.querySelector("#wbWordCount");
+  const qualHost = document.querySelector("#wbCaptionQualityHost");
   const segments = String(text || "").split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
   if (wc) wc.textContent = `${approxWords(text)} 词 · ${segments.length} 片段`;
-  if (!wrap) return;
-  wrap.innerHTML = segments.map((seg, i) => `
-    <span class="phrase-chip" title="${escapeHtml(seg)}">
-      <span>${escapeHtml(seg)}</span>
-      <button type="button" data-del-seg="${i}" aria-label="移除片段">×</button>
-    </span>
-  `).join("");
-  wrap.querySelectorAll("[data-del-seg]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const idx = Number(btn.dataset.delSeg);
-      const next = segments.filter((_, i) => i !== idx).join(", ");
-      const box = document.querySelector("#wbCaptionInput");
-      if (box) box.value = next;
-      state.captionDraft = next;
-      scheduleSaveCaption();
-      refreshPhraseChipsOnly(next);
-    });
-  });
+  if (qualHost) {
+    qualHost.innerHTML = renderCaptionQualityHtml(text, state.currentItem?.automotive);
+  }
+  if (wrap) {
+    wrap.innerHTML = renderSemanticPhraseChipsHtml(segments);
+  }
+  bindQualityAndChips(latestActions);
 }
 
 function scheduleSaveCaption() {
@@ -738,6 +875,10 @@ export async function flushCaptionSave() {
       row.caption_preview = (res.item.text || "").slice(0, 120);
       row.caption_words = res.item.caption_words || 0;
     }
+    if (state.activeProjectId) {
+      state.projectDirty = true;
+      latestActions?.refreshTopbar?.();
+    }
     return true;
   } catch (err) {
     updateSaveIndicator("error");
@@ -754,6 +895,18 @@ function bindWorkbenchEvents(host, actions, item) {
 
   host.querySelectorAll("[data-film]").forEach((btn) => {
     btn.addEventListener("click", () => actions.selectItem(btn.dataset.film));
+  });
+  host.querySelectorAll("#wbFilmFilterRow [data-ff]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.filmFilter = btn.dataset.ff;
+      renderWorkbenchView(host, actions);
+    });
+  });
+  host.querySelector("#wbAutoAdvanceBtn")?.addEventListener("click", () => {
+    state.autoAdvance = !state.autoAdvance;
+    savePref("autoAdvance", state.autoAdvance ? "1" : "0");
+    renderWorkbenchView(host, actions);
+    toast(state.autoAdvance ? "已开启评审后自动跳至下一待审" : "已关闭自动下张", "info", 1200);
   });
   host.querySelector("#wbPrevBtn")?.addEventListener("click", () => actions.stepItem(-1));
   host.querySelector("#wbNextBtn")?.addEventListener("click", () => actions.stepItem(1));
@@ -955,6 +1108,80 @@ function bindWorkbenchEvents(host, actions, item) {
     }, 450);
   });
 
+  host.querySelector("#wbInheritBtn")?.addEventListener("click", () => actions.inheritPrevAutomotive());
+  host.querySelector("#wbCopyAttrBtn")?.addEventListener("click", () => actions.copyCurrentAutomotive());
+  host.querySelector("#wbPasteAttrBtn")?.addEventListener("click", () => actions.pasteAutomotiveToCurrent());
+  host.querySelector("#wbPresetBtn")?.addEventListener("click", (e) => {
+    const customList = Array.isArray(state.customPresets) ? state.customPresets : [];
+    const allList = [...BUILTIN_AUTO_PRESETS, ...customList];
+    showPopover({
+      anchor: e.currentTarget,
+      html: `
+        <div class="popover-head" style="display:flex;align-items:center;justify-content:space-between;font-size:11px;color:var(--text-muted)">
+          <span>汽车属性预设</span>
+          <span class="mono">${allList.length}</span>
+        </div>
+        <div class="popover-list" id="popPresetList">
+          ${allList.map((pr, idx) => `
+            <div class="popover-row" style="gap:6px">
+              <button type="button" data-apply-preset="${idx}" style="flex:1;text-align:left;background:none;border:0;color:inherit;padding:0;cursor:pointer;display:flex;flex-direction:column;gap:1px">
+                <span style="font-weight:500">${escapeHtml(pr.label)}</span>
+                <span style="font-size:10px;color:var(--text-muted)">${escapeHtml(pr.desc || "自定义预设")}</span>
+              </button>
+              ${idx >= BUILTIN_AUTO_PRESETS.length ? `<button type="button" class="icon-btn" data-del-preset="${idx - BUILTIN_AUTO_PRESETS.length}" style="width:18px;height:18px" title="删除自定义预设">×</button>` : ""}
+            </div>
+          `).join("")}
+        </div>
+        <div style="padding:6px 8px;border-top:1px solid var(--border-subtle)">
+          <button class="btn btn-sm" type="button" id="popSavePresetBtn" style="width:100%;justify-content:center">+ 将当前属性存为自定义预设</button>
+        </div>
+      `,
+      onMount: (panel, close) => {
+        panel.querySelectorAll("[data-apply-preset]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const pr = allList[Number(btn.dataset.applyPreset)];
+            if (!pr) return;
+            close();
+            actions.updateItemAnnotation(item.name, { automotive: structuredClone(pr.automotive) }, { undoLabel: `预设：${pr.label}` });
+            toast(`已套用预设：${pr.label}`, "ok", 1400);
+          });
+        });
+        panel.querySelectorAll("[data-del-preset]").forEach((btn) => {
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const cIdx = Number(btn.dataset.delPreset);
+            const next = [...(state.customPresets || [])];
+            next.splice(cIdx, 1);
+            state.customPresets = next;
+            savePref("autoPresets", next);
+            toast("已删除自定义预设", "info", 1200);
+            close();
+          });
+        });
+        panel.querySelector("#popSavePresetBtn")?.addEventListener("click", async () => {
+          close();
+          const label = await openPromptModal({ title: "保存为自定义属性预设", placeholder: "如：旗舰 SUV 暗调棚拍" });
+          if (!label || !label.trim()) return;
+          const a = item.automotive || {};
+          const payload = {
+            domain: a.domain || "",
+            stage: a.stage || "",
+            body_type: a.body_type || "",
+            lighting: a.lighting || "",
+            style_tags: Array.isArray(a.style_tags) ? [...a.style_tags] : [],
+            cmf_features: Array.isArray(a.cmf_features) ? [...a.cmf_features] : [],
+            notes: a.notes || "",
+          };
+          const desc = [a.domain, a.stage, a.body_type, a.lighting].filter(Boolean).join(" · ") || "自定义组合";
+          const next = [...(state.customPresets || []), { id: `custom_${Date.now()}`, label: label.trim(), desc, automotive: payload }];
+          state.customPresets = next;
+          savePref("autoPresets", next);
+          toast(`已保存预设：${label.trim()}`, "ok");
+        });
+      },
+    });
+  });
+
   host.querySelector("#wbInferBtn")?.addEventListener("click", async () => {
     try {
       const res = await apiPost("/automotive/batch/infer", { names: [item.name], overwrite: false });
@@ -1014,15 +1241,8 @@ function bindWorkbenchEvents(host, actions, item) {
     });
   }
 
-  // Delete phrase chips
-  host.querySelectorAll("[data-del-seg]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const prev = state.captionDraft || "";
-      const segments = prev.split(/[,，;\n；。]+/).map((s) => s.trim()).filter(Boolean);
-      const next = segments.filter((_, i) => i !== Number(btn.dataset.delSeg)).join(", ");
-      applyCaptionChange(next, prev, actions, "移除短语");
-    });
-  });
+  // Bind caption linter fixes, phrase chip promote-to-first, and chip delete
+  bindQualityAndChips(actions);
 
   // Quick phrases
   host.querySelectorAll("[data-quick-phrase]").forEach((btn) => {

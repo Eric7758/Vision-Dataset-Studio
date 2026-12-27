@@ -6,15 +6,16 @@ function modeHints() {
       <span class="hint-item"><kbd class="kbd">O</kbd> 叠影</span>
       <span class="hint-item"><kbd class="kbd">Z</kbd> 斑马线</span>
       <span class="hint-item"><kbd class="kbd">L</kbd> 放大镜</span>
-      <span class="hint-item hint-item-extra"><kbd class="kbd">R</kbd> 比例线</span>
-      <span class="hint-item hint-item-extra"><kbd class="kbd">C</kbd> 裁切</span>
+      <span class="hint-item hint-item-extra"><kbd class="kbd">Alt+V</kbd> 沿用上张</span>
+      <span class="hint-item hint-item-extra"><kbd class="kbd">⇧C/⇧V</kbd> 复制属性</span>
       <span class="hint-item hint-item-extra"><kbd class="kbd">⌘Z</kbd> 撤销</span>
     `;
   }
   if (state.mode === "pairing") {
     return `
-      <span class="hint-item">点击连线核验叠影</span>
-      <span class="hint-item hint-item-extra">点击左图 + 右图手动配对</span>
+      <span class="hint-item"><kbd class="kbd">↑/↓</kbd> 切换</span>
+      <span class="hint-item"><kbd class="kbd">↵</kbd> 确认配对</span>
+      <span class="hint-item hint-item-extra">点击左图 + 右图手动连线</span>
     `;
   }
   if (state.mode === "gallery") {
@@ -24,7 +25,13 @@ function modeHints() {
       <span class="hint-item hint-item-extra"><kbd class="kbd">⌘A</kbd> 全选</span>
     `;
   }
-  return `<span class="hint-item"><kbd class="kbd">G</kbd> 整理 <kbd class="kbd">M</kbd> 配对 <kbd class="kbd">D</kbd> 标注 <kbd class="kbd">A</kbd> 洞察 <kbd class="kbd">E</kbd> 交付</span>`;
+  if (state.mode === "projects") {
+    return `
+      <span class="hint-item"><kbd class="kbd">⌘⇧S</kbd> 提交版本</span>
+      <span class="hint-item hint-item-extra"><kbd class="kbd">H</kbd> 项目库</span>
+    `;
+  }
+  return `<span class="hint-item"><kbd class="kbd">H</kbd> 项目 <kbd class="kbd">G</kbd> 整理 <kbd class="kbd">M</kbd> 配对 <kbd class="kbd">D</kbd> 标注 <kbd class="kbd">A</kbd> 洞察 <kbd class="kbd">E</kbd> 交付</span>`;
 }
 
 export function renderStatusbar() {

@@ -63,6 +63,9 @@ export function renderTopbar(actions) {
         <span class="workspace-pill-name">${escapeHtml(wsName)}</span>
         ${count > 0 ? `<span class="mono" style="color:var(--text-muted);font-size:10px">${count}</span>` : ""}
       </button>
+      <button class="topbar-proj-btn ${state.mode === "projects" ? "active" : ""}" type="button" id="openProjectsHubBtn" title="汽车设计项目中心 (H)">
+        ${icons.briefcase(13)}<span>项目库</span>
+      </button>
     </div>
 
     <div class="topbar-center">
@@ -87,6 +90,11 @@ export function renderTopbar(actions) {
     </div>
 
     <div class="topbar-right">
+      ${state.activeProjectId ? `
+        <button class="btn btn-sm ${state.projectDirty ? "btn-primary" : ""}" type="button" id="topbarCommitBtn" title="提交项目新版本 (⌘⇧S)">
+          ${icons.save(12)}<span>${state.projectDirty ? "提交版本*" : "提交版本"}</span>
+        </button>
+      ` : ""}
       <div class="topbar-undo-group">
         <button class="icon-btn" type="button" id="topbarUndoBtn" title="${canUndo ? `撤销：${escapeHtml(state.undoStack[state.undoStack.length - 1].label)} (⌘Z)` : "无可撤销操作 (⌘Z)"}" ${canUndo ? "" : "disabled"}>${icons.undo(13)}</button>
         <button class="icon-btn" type="button" id="topbarRedoBtn" title="${canRedo ? `重做：${escapeHtml(state.redoStack[state.redoStack.length - 1].label)} (⇧⌘Z)` : "无可重做操作 (⇧⌘Z)"}" ${canRedo ? "" : "disabled"}>${icons.redo(13)}</button>
@@ -111,6 +119,8 @@ export function renderTopbar(actions) {
 
   host.querySelector("#brandBtn")?.addEventListener("click", () => actions.setMode("gallery"));
   host.querySelector("#openWorkspaceBtn")?.addEventListener("click", () => actions.openWorkspaceDrawer());
+  host.querySelector("#openProjectsHubBtn")?.addEventListener("click", () => actions.setMode("projects"));
+  host.querySelector("#topbarCommitBtn")?.addEventListener("click", () => actions.commitProjectVersion());
   host.querySelectorAll("[data-mode]").forEach((btn) => {
     btn.addEventListener("click", () => actions.setMode(btn.dataset.mode));
   });

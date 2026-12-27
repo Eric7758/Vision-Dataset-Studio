@@ -70,16 +70,22 @@ class PairingAndTelemetryTests(unittest.TestCase):
         ws.open_dirs(control1_dir=str(ctrl), result_dir=str(res), control_count=1, load_state=False)
 
         result = suggest_orphan_pairs(ws, role="control1", min_score=35.0)
-        self.assertEqual(result["high_confidence_count"], 2)
+        self.assertEqual(result["high_confidence_count"], 3)
+        self.assertEqual(result["flipped_count"], 1)
         mapping = {s["control_name"]: s for s in result["suggestions"]}
         self.assertIn("raw_sketch_902", mapping)
         self.assertIn("raw_sketch_715", mapping)
+        self.assertIn("raw_sketch_mirror_304", mapping)
         self.assertEqual(mapping["raw_sketch_902"]["result_name"], "studio_final_alpha")
         self.assertEqual(mapping["raw_sketch_715"]["result_name"], "studio_final_beta")
+        self.assertEqual(mapping["raw_sketch_mirror_304"]["result_name"], "studio_final_gamma")
+        self.assertTrue(mapping["raw_sketch_mirror_304"]["flipped"])
         self.assertGreaterEqual(mapping["raw_sketch_902"]["score"], 75.0)
         self.assertGreaterEqual(mapping["raw_sketch_715"]["score"], 75.0)
+        self.assertGreaterEqual(mapping["raw_sketch_mirror_304"]["score"], 75.0)
         self.assertEqual(mapping["raw_sketch_902"]["tier"], "high")
         self.assertEqual(mapping["raw_sketch_715"]["tier"], "high")
+        self.assertEqual(mapping["raw_sketch_mirror_304"]["tier"], "high")
 
     def test_audit_existing_pairs_and_link_unlink_roundtrip(self):
         ctrl, res = self._copy_demo()
@@ -91,19 +97,19 @@ class PairingAndTelemetryTests(unittest.TestCase):
         self.assertEqual(aud["suspected_mispairs"], 0)
 
         before_orphans = ws.get_workspace_summary()["counts"]["orphan_controls"]
-        self.assertEqual(before_orphans, 2)
+        self.assertEqual(before_orphans, 3)
 
         linked = ws.link_control_to_result("raw_sketch_902", "studio_final_alpha", role="control1")
         self.assertEqual(linked["linked"]["result_name"], "studio_final_alpha")
         after_link = ws.get_workspace_summary()["counts"]
-        self.assertEqual(after_link["orphan_controls"], 1)
+        self.assertEqual(after_link["orphan_controls"], 2)
         item = ws.get_item("studio_final_alpha")
         self.assertTrue(item["exists"]["control1"])
         self.assertTrue(item["exists"]["result"])
 
         ws.unlink_control_role("studio_final_alpha", role="control1")
         after_unlink = ws.get_workspace_summary()["counts"]
-        self.assertEqual(after_unlink["orphan_controls"], 2)
+        self.assertEqual(after_unlink["orphan_controls"], 3)
         self.assertFalse(ws.get_item("studio_final_alpha")["exists"]["control1"])
 
     def test_cmf_palette_and_image_telemetry(self):
@@ -250,7 +256,8 @@ class V25HttpRoutesTests(unittest.TestCase):
     def test_v25_http_endpoints(self):
         st, sug = self._get("/api/v1/automotive/pairing/suggest?role=control1&min_score=35")
         self.assertEqual(st, 200)
-        self.assertEqual(sug["high_confidence_count"], 2)
+        self.assertEqual(sug["high_confidence_count"], 3)
+        self.assertEqual(sug["flipped_count"], 1)
 
         st, aud = self._get("/api/v1/automotive/pairing/audit?role=control1")
         self.assertEqual(st, 200)
@@ -282,14 +289,14 @@ class V25HttpRoutesTests(unittest.TestCase):
         })
         self.assertEqual(st, 200)
         self.assertEqual(len(app_res["applied"]), 1)
-        self.assertEqual(app_res["workspace"]["counts"]["orphan_controls"], 1)
+        self.assertEqual(app_res["workspace"]["counts"]["orphan_controls"], 2)
 
         st, unl_res = self._post("/api/v1/automotive/pairing/unlink", {
             "name": "studio_final_alpha",
             "role": "control1",
         })
         self.assertEqual(st, 200)
-        self.assertEqual(unl_res["workspace"]["counts"]["orphan_controls"], 2)
+        self.assertEqual(unl_res["workspace"]["counts"]["orphan_controls"], 3)
 
 
 if __name__ == "__main__":

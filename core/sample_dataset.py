@@ -138,6 +138,20 @@ DEMO_ANNOTATIONS: dict[str, dict] = {
             "notes": "warm sand matte boxy SUV with square spare cover (unpaired demo)",
         },
     },
+    "studio_final_gamma": {
+        "status": "pending",
+        "rating": 5,
+        "automotive": {
+            "domain": "exterior",
+            "stage": "render",
+            "viewpoint": "front_34",
+            "body_type": "coupe",
+            "lighting": "studio_soft",
+            "style_tags": ["minimalist", "aerodynamic"],
+            "cmf_features": ["metallic_paint", "flush_handles", "panoramic_glass", "fastback_roof"],
+            "notes": "ceramic pearl white GT fastback (mirrored sketch orphan demo)",
+        },
+    },
 }
 
 

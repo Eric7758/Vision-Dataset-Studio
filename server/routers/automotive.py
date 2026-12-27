@@ -50,10 +50,22 @@ class PairLinkItem(BaseModel):
     control_name: str = ""
     result_name: str = ""
     role: str = "control1"
+    flip_horizontal: bool = False
+    align_shift: bool = False
+    dx_pct: float = 0.0
+    dy_pct: float = 0.0
 
 
 class PairApplyRequest(BaseModel):
     pairs: list[PairLinkItem] = []
+
+
+class PairTransformRequest(BaseModel):
+    name: str = ""
+    role: str = "control1"
+    flip_horizontal: bool = False
+    dx_pct: float = 0.0
+    dy_pct: float = 0.0
 
 
 class PairUnlinkRequest(BaseModel):
@@ -158,13 +170,34 @@ def pairing_apply(req: PairApplyRequest, ws: DatasetWorkspace = Depends(get_work
     errors: list[dict] = []
     for p in req.pairs:
         try:
-            res = ws.link_control_to_result(p.control_name, p.result_name, role=p.role)
+            res = ws.link_control_to_result(
+                p.control_name,
+                p.result_name,
+                role=p.role,
+                flip_horizontal=p.flip_horizontal,
+                align_shift=p.align_shift,
+                dx_pct=p.dx_pct,
+                dy_pct=p.dy_pct,
+            )
             applied.append(res["linked"])
         except Exception as exc:
             errors.append({"control_name": p.control_name, "result_name": p.result_name, "error": str(exc)})
     if applied:
         touch_active_project_content()
     return {"ok": True, "applied": applied, "errors": errors, "workspace": ws.get_workspace_summary()}
+
+
+@router.post("/pairing/transform")
+def pairing_transform(req: PairTransformRequest, ws: DatasetWorkspace = Depends(get_workspace)):
+    res = ws.transform_control_image(
+        req.name,
+        role=req.role,
+        flip_horizontal=req.flip_horizontal,
+        dx_pct=req.dx_pct,
+        dy_pct=req.dy_pct,
+    )
+    touch_active_project_content()
+    return {"ok": True, **res}
 
 
 @router.post("/pairing/unlink")

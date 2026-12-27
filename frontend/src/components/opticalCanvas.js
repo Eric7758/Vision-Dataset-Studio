@@ -24,11 +24,15 @@ function loadImage(url) {
   });
 }
 
-function grayscaleFromImage(img, w, h) {
+function grayscaleFromImage(img, w, h, flipHorizontal = false) {
   const off = document.createElement("canvas");
   off.width = w;
   off.height = h;
   const ctx = off.getContext("2d", { willReadFrequently: true });
+  if (flipHorizontal) {
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+  }
   ctx.drawImage(img, 0, 0, w, h);
   const rgba = ctx.getImageData(0, 0, w, h).data;
   const gray = new Uint8Array(w * h);
@@ -46,6 +50,7 @@ export async function renderSobelContourCanvas(canvas, controlUrl, {
   opacity = 0.85,
   threshold = 28,
   maxWidth = 640,
+  flipHorizontal = false,
 } = {}) {
   if (!canvas || !controlUrl) return false;
   let img;
@@ -60,7 +65,7 @@ export async function renderSobelContourCanvas(canvas, controlUrl, {
   canvas.width = w;
   canvas.height = h;
 
-  const gray = grayscaleFromImage(img, w, h);
+  const gray = grayscaleFromImage(img, w, h, flipHorizontal);
   const ctx = canvas.getContext("2d");
   const out = ctx.createImageData(w, h);
   const data = out.data;

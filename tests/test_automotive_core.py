@@ -240,10 +240,10 @@ class AutomotiveWorkspaceAndAuditTests(unittest.TestCase):
     def test_bundled_demo_workspace_loads_with_duplicate_pair(self):
         ws = dw.DatasetWorkspace()
         summary = load_demo_workspace(ws)
-        self.assertEqual(summary["counts"]["all"], 11)
+        self.assertEqual(summary["counts"]["all"], 13)
         self.assertEqual(summary["counts"]["approved"], 4)
-        self.assertEqual(summary["counts"]["orphan_controls"], 2)
-        self.assertEqual(summary["counts"]["orphan_results"], 2)
+        self.assertEqual(summary["counts"]["orphan_controls"], 3)
+        self.assertEqual(summary["counts"]["orphan_results"], 3)
         clusters = find_near_duplicates(ws, threshold=6)
         self.assertGreaterEqual(len(clusters), 1)
 

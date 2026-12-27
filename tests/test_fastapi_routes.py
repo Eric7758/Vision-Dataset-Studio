@@ -114,12 +114,12 @@ class FastAPIRoutesTests(unittest.TestCase):
     def test_automotive_demo_and_audit_and_dedup(self):
         status, loaded = self._post("/api/v1/automotive/workspace/load-demo", {})
         self.assertEqual(status, 200)
-        self.assertEqual(loaded["workspace"]["counts"]["all"], 11)
+        self.assertEqual(loaded["workspace"]["counts"]["all"], 13)
 
         status, audit_res = self._get("/api/v1/automotive/audit")
         self.assertEqual(status, 200)
-        self.assertEqual(audit_res["audit"]["summary"]["total"], 11)
-        self.assertEqual(audit_res["audit"]["summary"]["missing_caption"], 4)
+        self.assertEqual(audit_res["audit"]["summary"]["total"], 13)
+        self.assertEqual(audit_res["audit"]["summary"]["missing_caption"], 5)
         self.assertGreater(audit_res["audit"]["summary"]["readiness_score"], 0)
         self.assertEqual(len(audit_res["audit"]["distributions"]["viewpoint_radar"]), 6)
 

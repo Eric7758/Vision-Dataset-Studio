@@ -29,7 +29,17 @@ function renderLogs(logs) {
   }).join("");
 }
 
+let syncedProjectId = "";
+
 export function renderPipelineView(host, actions) {
+  if (state.activeProjectId && state.activeProjectId !== syncedProjectId) {
+    syncedProjectId = state.activeProjectId;
+    pipelineForm.expTrigger = state.activeProjectProfile?.trigger_word || "";
+    pipelineForm.expName = (state.activeProjectName || "automotive_dataset").replace(/[^\w\u4e00-\u9fff-]+/g, "_");
+  } else if (!state.activeProjectId && syncedProjectId) {
+    syncedProjectId = "";
+  }
+
   if (!hasWorkspaceItems()) {
     host.innerHTML = `
       <div class="empty-studio">

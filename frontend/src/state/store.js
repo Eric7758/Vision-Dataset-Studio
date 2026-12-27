@@ -63,7 +63,7 @@ const defaultAiConfig = {
 
 export const state = {
   theme: readStr("theme", "dark"),
-  mode: "gallery", // gallery | pairing | workbench | audit | pipeline
+  mode: "gallery", // projects | gallery | pairing | workbench | audit | pipeline
   taxonomy: null,
   statuses: ["pending", "approved", "rejected"],
   singleFields: ["domain", "stage", "viewpoint", "body_type", "lighting"],
@@ -72,6 +72,8 @@ export const state = {
   workspace: null,
   activeProjectId: "",
   activeProjectName: "",
+  activeProjectProfile: null,
+  projectDirty: false,
   projects: [],
 
   items: [],
@@ -100,6 +102,10 @@ export const state = {
   facetCollapsed: false,
   filmCollapsed: false,
   inspectorCollapsed: false,
+  autoAdvance: readStr("autoAdvance", "0") === "1",
+  filmFilter: "all", // all | pending | no_txt
+  copiedAutomotive: null,
+  customPresets: readJson("autoPresets", []),
 
   // Selection & current item
   selection: new Set(),
@@ -140,6 +146,8 @@ export const state = {
     suggest: null,
     audit: null,
     selectedKey: "",
+    minConfidence: 75,
+    verifyMode: "overlay", // overlay | split | blink
   },
 
   // Per-item CMF palette & quality telemetry cache

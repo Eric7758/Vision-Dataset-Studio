@@ -32,7 +32,7 @@ def compute_dhash(path: Path) -> Optional[int]:
     try:
         with Image.open(path) as img:
             gray = ImageOps.exif_transpose(img).convert("L").resize((9, 8), Image.Resampling.BILINEAR)
-            pixels = list(gray.getdata())
+            pixels = list(gray.get_flattened_data()) if hasattr(gray, "get_flattened_data") else list(gray.getdata())
         bits = 0
         for row in range(8):
             offset = row * 9

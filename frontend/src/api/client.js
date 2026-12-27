@@ -56,6 +56,10 @@ export function projectThumbUrl(id) {
   return `${API_BASE}/projects/thumbnail?id=${encodeURIComponent(id)}`;
 }
 
+export function projectPreviewUrl(id, index = 0) {
+  return `${API_BASE}/projects/preview?id=${encodeURIComponent(id)}&index=${encodeURIComponent(index)}`;
+}
+
 export function exportDownloadUrl() {
   return `${API_BASE}/export/download`;
 }

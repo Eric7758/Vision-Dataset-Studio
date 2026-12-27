@@ -1119,14 +1119,72 @@ class BatchOperations(_StateProxy):
         return {"restored": len(target_set), "workspace": summary}
 
     # ------------------------------------------------------------------
-    # 智能配对提交与错配拆解
+    # 智能配对提交、镜像/偏移校正与错配拆解
     # ------------------------------------------------------------------
+    @staticmethod
+    def _transform_image_file(
+        path: Path,
+        *,
+        flip_horizontal: bool = False,
+        dx_pct: float = 0.0,
+        dy_pct: float = 0.0,
+    ) -> bool:
+        if not flip_horizontal and abs(dx_pct) < 1.0 and abs(dy_pct) < 1.0:
+            return False
+        from statistics import median
+
+        from PIL import Image, ImageOps
+
+        with Image.open(path) as raw:
+            img = ImageOps.exif_transpose(raw)
+            fmt = (raw.format or "").upper()
+            has_alpha = img.mode in ("RGBA", "LA")
+            work = img.convert("RGBA" if has_alpha else "RGB")
+            if flip_horizontal:
+                work = ImageOps.mirror(work)
+            if abs(dx_pct) >= 1.0 or abs(dy_pct) >= 1.0:
+                w, h = work.size
+                sx = int(round((dx_pct / 100.0) * w))
+                sy = int(round((dy_pct / 100.0) * h))
+                corners = [
+                    work.getpixel((0, 0)),
+                    work.getpixel((w - 1, 0)),
+                    work.getpixel((0, h - 1)),
+                    work.getpixel((w - 1, h - 1)),
+                ]
+                fill = tuple(int(median(c[i] for c in corners)) for i in range(len(corners[0])))
+                canvas = Image.new(work.mode, (w, h), fill)
+                # Shift control image to align with result coordinates
+                canvas.paste(work, (-sx, -sy))
+                work = canvas
+
+            suffix = path.suffix.lower()
+            save_kwargs: dict = {}
+            if suffix in (".jpg", ".jpeg", ".jfif") or fmt == "JPEG":
+                work = work.convert("RGB")
+                save_format = "JPEG"
+                save_kwargs = {"quality": 95, "optimize": True}
+            elif suffix == ".webp" or fmt == "WEBP":
+                save_format = "WEBP"
+                save_kwargs = {"quality": 95}
+            else:
+                save_format = "PNG"
+                save_kwargs = {"optimize": True}
+            tmp_path = path.with_name(f".vds_tx_{uuid.uuid4().hex}{path.suffix}")
+            work.save(tmp_path, format=save_format, **save_kwargs)
+            tmp_path.replace(path)
+        return True
+
     def link_control_to_result(
         self,
         control_name: str,
         result_name: str,
         *,
         role: str = "control1",
+        flip_horizontal: bool = False,
+        align_shift: bool = False,
+        dx_pct: float = 0.0,
+        dy_pct: float = 0.0,
     ) -> dict:
         if role not in CONTROL_ROLES:
             raise ValueError(f"Unsupported control role: {role}")
@@ -1149,7 +1207,6 @@ class BatchOperations(_StateProxy):
             raise FileExistsError(f"{result_name} already has a {role} image; unlink it first.")
 
         ctrl_root = self.dirs.get(role) or src_path.parent
-        # Preserve subfolder structure of result_name if any
         res_rel = Path(str(result_name).replace("\\", "/"))
         parent_parts = [p for p in res_rel.parent.parts if p not in ("", ".")]
         target_dir = ctrl_root.joinpath(*parent_parts) if parent_parts else ctrl_root
@@ -1159,10 +1216,15 @@ class BatchOperations(_StateProxy):
             raise FileExistsError(f"Target control file already exists: {target_path}")
 
         src_path.rename(target_path)
+        transformed = self._transform_image_file(
+            target_path,
+            flip_horizontal=bool(flip_horizontal),
+            dx_pct=float(dx_pct) if align_shift else 0.0,
+            dy_pct=float(dy_pct) if align_shift else 0.0,
+        )
         self.files[role].pop(control_name, None)
         self.files[role][result_name] = target_path
 
-        # Remove orphan control entry if it no longer owns any role image or caption
         still_used = any(control_name in self.files[r] for r in IMAGE_ROLES) or control_name in self.txt_files
         if not still_used:
             self.file_names = [n for n in self.file_names if n != control_name]
@@ -1183,8 +1245,48 @@ class BatchOperations(_StateProxy):
                 "role": role,
                 "from": str(src_path),
                 "to": str(target_path),
+                "flipped": bool(flip_horizontal),
+                "shift_aligned": bool(align_shift and (abs(dx_pct) >= 1.0 or abs(dy_pct) >= 1.0)),
+                "transformed": transformed,
             },
             "item": self._workspace._serialize_item(result_name),
+            "workspace": self._workspace.get_workspace_summary(),
+        }
+
+    def transform_control_image(
+        self,
+        name: str,
+        *,
+        role: str = "control1",
+        flip_horizontal: bool = False,
+        dx_pct: float = 0.0,
+        dy_pct: float = 0.0,
+    ) -> dict:
+        if role not in CONTROL_ROLES:
+            raise ValueError(f"Unsupported control role: {role}")
+        name = str(name or "").strip()
+        if name not in self.file_names:
+            raise KeyError(name)
+        src_path = self.files[role].get(name)
+        if not src_path or not src_path.exists():
+            raise FileNotFoundError(f"{role} image not found for item: {name}")
+        transformed = self._transform_image_file(
+            src_path,
+            flip_horizontal=bool(flip_horizontal),
+            dx_pct=float(dx_pct or 0.0),
+            dy_pct=float(dy_pct or 0.0),
+        )
+        if transformed:
+            self._workspace._invalidate_image_state(name)
+            self._workspace._ensure_resolution_index()
+        return {
+            "transformed": transformed,
+            "name": name,
+            "role": role,
+            "flipped": bool(flip_horizontal),
+            "dx_pct": float(dx_pct or 0.0),
+            "dy_pct": float(dy_pct or 0.0),
+            "item": self._workspace._serialize_item(name),
             "workspace": self._workspace.get_workspace_summary(),
         }
 

@@ -153,6 +153,7 @@ export function renderGalleryView(host, actions) {
           </div>
 
           <div class="gallery-toolbar-right">
+            <button class="btn btn-sm" type="button" id="galUploadBtn" title="导入图像至结果图或控制图目录">${icons.upload(12)}<span>导入图像</span></button>
             <select id="galSortSel" style="height:28px;font-size:12px" aria-label="排序方式">
               <option value="name" ${state.filters.sort_by === "name" ? "selected" : ""}>按文件名</option>
               <option value="status" ${state.filters.sort_by === "status" ? "selected" : ""}>按评审状态</option>
@@ -228,6 +229,7 @@ export function renderGalleryView(host, actions) {
             <button class="btn btn-sm" type="button" id="batchAttrBtn">赋属性</button>
             <button class="btn btn-sm" type="button" id="batchCompileBtn">合成 Caption</button>
             <button class="btn btn-sm" type="button" id="batchInferBtn">推测属性</button>
+            <button class="btn btn-sm" type="button" id="batchRenameBtn">规范命名</button>
             <button class="btn btn-sm" type="button" id="batchPhraseBtn">批量改词</button>
             <button class="btn btn-sm" type="button" id="batchAiBtn">${icons.spark(12)}<span>AI 标注</span></button>
             <button class="btn btn-sm btn-ghost" type="button" id="batchClearSel">取消</button>
@@ -462,7 +464,7 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
           <label class="field"><span>语言</span><select id="bcLang"><option value="en">English</option><option value="zh">简体中文</option></select></label>
           <label class="field"><span>模式</span><select id="bcMode"><option value="natural">自然语言</option><option value="tag">Tag 逗号标签</option><option value="edit_pair">草图改型指令</option></select></label>
           <label class="field"><span>已有标注处理</span><select id="bcOverwrite"><option value="skip">跳过已有</option><option value="overwrite">覆盖全部</option><option value="append">追加到末尾</option></select></label>
-          <label class="field"><span>Trigger Word（可选）</span><input id="bcTrigger" placeholder="如：vds_ev" /></label>
+          <label class="field"><span>Trigger Word（可选）</span><input id="bcTrigger" value="${escapeHtml(state.activeProjectProfile?.trigger_word || "")}" placeholder="如：vds_ev" /></label>
         </div>
         <div class="diff-preview-box" id="bcDiffPreview"></div>
       `,
@@ -542,6 +544,213 @@ function bindGalleryEvents(host, actions, keepFocus, caretPos) {
           toast(`已批量更新 ${res.changed} 项属性`, "ok");
           await actions.refreshItems();
         } catch (err) { toast(err.message, "error"); }
+      },
+    });
+  });
+
+  host.querySelector("#galUploadBtn")?.addEventListener("click", () => {
+    const cc = Math.max(0, state.workspace?.settings?.control_count ?? 1);
+    const roles = ["result"];
+    for (let i = 1; i <= cc; i++) roles.push(`control${i}`);
+    let pickedFiles = [];
+
+    const readAsDataUrl = (file) => new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ""));
+      reader.onerror = () => reject(new Error(`读取文件失败: ${file.name}`));
+      reader.readAsDataURL(file);
+    });
+
+    openModal({
+      title: "导入图像至当前工作区",
+      confirmText: "开始导入",
+      wide: true,
+      bodyHtml: `
+        <div class="form-grid-2">
+          <label class="field">
+            <span>目标槽位</span>
+            <select id="upRoleSel">
+              ${roles.map((r) => `<option value="${r}">${r === "result" ? "result（主效果图目录）" : `${r}（控制图目录）`}</option>`).join("")}
+            </select>
+          </label>
+          <label class="field">
+            <span>子目录（可选）</span>
+            <input id="upFolderInput" value="${escapeHtml(state.filters.folder || "")}" placeholder="留空写入根目录" />
+          </label>
+        </div>
+        <label class="field" style="margin-top:8px">
+          <span>选择或拖拽图像文件（支持多选）</span>
+          <input id="upFileInput" type="file" multiple accept="image/*" style="padding:10px;border:1px dashed var(--border-strong);border-radius:var(--radius-sm);background:var(--bg-canvas);cursor:pointer" />
+        </label>
+        <div id="upFileSummary" style="font-size:11.5px;color:var(--text-muted);margin-top:6px">尚未选择文件</div>
+      `,
+      onMount: (el) => {
+        const fi = el.querySelector("#upFileInput");
+        const sum = el.querySelector("#upFileSummary");
+        fi?.addEventListener("change", () => {
+          pickedFiles = Array.from(fi.files || []);
+          if (sum) {
+            sum.textContent = pickedFiles.length
+              ? `已选 ${pickedFiles.length} 个文件：${pickedFiles.slice(0, 4).map((f) => f.name).join(", ")}${pickedFiles.length > 4 ? " …" : ""}`
+              : "尚未选择文件";
+          }
+        });
+      },
+      onConfirm: async (el) => {
+        if (!pickedFiles.length) {
+          toast("请先选择至少一张图像文件", "warn");
+          return false;
+        }
+        const role = el.querySelector("#upRoleSel")?.value || "result";
+        const folder = el.querySelector("#upFolderInput")?.value?.trim() || "";
+        let ok = 0;
+        let fail = 0;
+        let lastSummary = null;
+        for (const f of pickedFiles) {
+          try {
+            const dataUrl = await readAsDataUrl(f);
+            const res = await apiPost("/item/upload-role-image", {
+              role,
+              filename: f.name,
+              data: dataUrl,
+              mime_type: f.type || "",
+              folder,
+            });
+            ok += 1;
+            lastSummary = res.workspace || lastSummary;
+          } catch {
+            fail += 1;
+          }
+        }
+        if (ok > 0) {
+          if (lastSummary) state.workspace = lastSummary;
+          state.pairing.loaded = false;
+          state.projectDirty = Boolean(state.activeProjectId);
+          state.imageVersion += 1;
+          await actions.refreshItems();
+          const oc = state.workspace?.counts?.orphan_controls || 0;
+          const or = state.workspace?.counts?.orphan_results || 0;
+          const orphanHint = oc > 0 && or > 0 ? `（检测到 ${Math.min(oc, or)} 组待配对孤儿图）` : "";
+          toast(`已导入 ${ok} 张图像至 ${role}${fail ? `，${fail} 张失败` : ""}${orphanHint}`, fail ? "warn" : "ok");
+        } else {
+          toast("导入失败，请检查文件格式", "error");
+          return false;
+        }
+      },
+    });
+  });
+
+  host.querySelector("#batchRenameBtn")?.addEventListener("click", () => {
+    const selList = names();
+    const selItems = selList.slice(0, 6).map((n) => state.items.find((x) => x.name === n)).filter(Boolean);
+    const computeNewBase = (base, op, val, oldV, newV) => {
+      if (op === "add_prefix") return val ? `${val}${base}` : base;
+      if (op === "add_suffix") return val ? `${base}${val}` : base;
+      if (op === "delete") {
+        const toks = val.split(/[,，]/).map((t) => t.trim()).filter(Boolean);
+        let out = base;
+        toks.forEach((t) => { out = out.replaceAll(t, ""); });
+        return out || base;
+      }
+      if (op === "replace") return oldV ? base.replaceAll(oldV, newV) : base;
+      return base;
+    };
+
+    openModal({
+      title: `批量规范命名（${selList.length} 项）`,
+      confirmText: "执行重命名",
+      wide: true,
+      bodyHtml: `
+        <div class="form-grid-2">
+          <label class="field">
+            <span>命名规则</span>
+            <select id="brOp">
+              <option value="add_prefix">添加前缀</option>
+              <option value="add_suffix">添加后缀</option>
+              <option value="replace">替换字符串</option>
+              <option value="delete">删除指定词（逗号分隔）</option>
+            </select>
+          </label>
+          <label class="field" id="brValWrap">
+            <span id="brValLabel">前缀 / 后缀 / 删除词</span>
+            <input id="brVal" placeholder="例如：ev_gt_" />
+          </label>
+          <label class="field hidden" id="brOldWrap">
+            <span>原字符串</span>
+            <input id="brOld" placeholder="例如：raw_" />
+          </label>
+          <label class="field hidden" id="brNewWrap">
+            <span>替换为</span>
+            <input id="brNew" placeholder="例如：std_" />
+          </label>
+        </div>
+        <div class="diff-preview-box" id="brDiffPreview"></div>
+      `,
+      onMount: (el) => {
+        const opSel = el.querySelector("#brOp");
+        const syncVisibility = () => {
+          const isRep = opSel.value === "replace";
+          el.querySelector("#brValWrap")?.classList.toggle("hidden", isRep);
+          el.querySelector("#brOldWrap")?.classList.toggle("hidden", !isRep);
+          el.querySelector("#brNewWrap")?.classList.toggle("hidden", !isRep);
+        };
+        const updateDiff = () => {
+          const op = opSel.value;
+          const val = el.querySelector("#brVal")?.value || "";
+          const oldV = el.querySelector("#brOld")?.value || "";
+          const newV = el.querySelector("#brNew")?.value || "";
+          const box = el.querySelector("#brDiffPreview");
+          if (!box) return;
+          box.innerHTML = `
+            <div class="diff-preview-title">文件名实时变更预览（前 ${selItems.length} 项）</div>
+            ${selItems.map((it) => {
+              const base = it.name.split("/").pop();
+              const next = computeNewBase(base, op, val, oldV, newV);
+              const changed = next !== base;
+              return `
+                <div class="diff-row">
+                  <span class="diff-before">- ${escapeHtml(base)}</span>
+                  <span class="${changed ? "diff-after" : "diff-row-name"}">+ ${escapeHtml(next)}</span>
+                </div>
+              `;
+            }).join("")}
+          `;
+        };
+        syncVisibility();
+        updateDiff();
+        opSel?.addEventListener("change", () => { syncVisibility(); updateDiff(); });
+        ["#brVal", "#brOld", "#brNew"].forEach((s) => el.querySelector(s)?.addEventListener("input", updateDiff));
+      },
+      onConfirm: async (el) => {
+        const op = el.querySelector("#brOp").value;
+        const val = el.querySelector("#brVal")?.value || "";
+        const oldV = el.querySelector("#brOld")?.value || "";
+        const newV = el.querySelector("#brNew")?.value || "";
+        if (op === "replace" && !oldV) {
+          toast("请输入需要替换的原字符串", "warn");
+          return false;
+        }
+        if (op !== "replace" && !val) {
+          toast("请输入命名规则文本", "warn");
+          return false;
+        }
+        try {
+          const res = await apiPost("/batch/rename", {
+            names: selList,
+            operation: op,
+            value: val,
+            old_value: oldV,
+            new_value: newV,
+          });
+          state.selection.clear();
+          state.projectDirty = Boolean(state.activeProjectId);
+          state.imageVersion += 1;
+          toast(`已重命名 ${res.changed || 0} 项`, "ok");
+          await actions.refreshItems();
+        } catch (err) {
+          toast(err.message, "error");
+          return false;
+        }
       },
     });
   });
